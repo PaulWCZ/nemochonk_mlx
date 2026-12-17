@@ -328,10 +328,15 @@ def parse_mistral_tool_calls(raw_tool_str: str) -> List[Dict[str, Any]]:
         return []
 
 
-def _load_pil_from_block(blk: Dict[str, Any]):
-    """Decode a PIL RGB image from OpenAI `image_url`, Anthropic `image`, or `image_path`."""
+def _load_pil_from_block(blk: Dict[str, Any], max_side: int = 1008):
+    """Decode a PIL RGB image from OpenAI `image_url`, Anthropic `image`, or `image_path`.
+
+    Caps the longest side to `max_side` (default 1008px, a multiple of 28) so Pixtral ViT
+    stays fast (~1-2s) and within 64 GB unified memory without triggering macOS swap.
+    """
     from PIL import Image
 
+    img = None
     btype = blk.get("type")
     if btype == "image_url":
         url = blk.get("image_url", "")
@@ -339,17 +344,26 @@ def _load_pil_from_block(blk: Dict[str, Any]):
             url = url.get("url", "")
         if url.startswith("data:") and ";base64," in url:
             raw = base64.b64decode(url.split(";base64,", 1)[1])
-            return Image.open(io.BytesIO(raw)).convert("RGB")
-        if url and Path(url).exists():
-            return Image.open(url).convert("RGB")
+            img = Image.open(io.BytesIO(raw)).convert("RGB")
+        elif url and Path(url).exists():
+            img = Image.open(url).convert("RGB")
     elif btype == "image":
         src = blk.get("source", {})
         if isinstance(src, dict) and src.get("type") == "base64" and src.get("data"):
             raw = base64.b64decode(src["data"])
-            return Image.open(io.BytesIO(raw)).convert("RGB")
+            img = Image.open(io.BytesIO(raw)).convert("RGB")
     elif btype == "image_path" and blk.get("path"):
-        return Image.open(blk["path"]).convert("RGB")
-    return None
+        img = Image.open(blk["path"]).convert("RGB")
+
+    if img is not None and max_side > 0:
+        w, h = img.size
+        if max(w, h) > max_side:
+            scale = max_side / max(w, h)
+            img = img.resize(
+                (max(28, int(w * scale)), max(28, int(h * scale))),
+                Image.Resampling.LANCZOS,
+            )
+    return img
 
 
 def _to_mistral_messages(messages: List[Dict[str, Any]]) -> List[Any]:
@@ -416,6 +430,64 @@ def _to_mistral_tools(tools: Optional[List[Dict[str, Any]]]) -> Optional[List[To
             )
         )
     return out
+
+
+PREFILL_STEP_SIZE = 512
+
+
+def _chunked_prefill(
+    model,
+    prefill_ids: List[int],
+    fused_embeds: Optional[mx.array],
+    cache: List[Any],
+    idx_cache: List[Optional[Dict[str, mx.array]]],
+    need_all_hidden: bool = False,
+    step_size: int = PREFILL_STEP_SIZE,
+):
+    """Run prefill in bounded chunks (`step_size=512`) to keep peak Metal RAM flat on 64 GB Macs."""
+    total = len(prefill_ids)
+    hidden_chunks: List[mx.array] = []
+    last_logits = None
+
+    for start in range(0, total, step_size):
+        end = min(start + step_size, total)
+        is_last = end == total
+        if fused_embeds is not None:
+            chunk_emb = fused_embeds[:, start:end, :]
+            if is_last:
+                last_logits, h_chunk = model.forward_with_hidden(
+                    None, cache=cache, indexer_caches=idx_cache, inputs_embeds=chunk_emb
+                )
+            else:
+                h_chunk = model.model(
+                    None, cache=cache, indexer_caches=idx_cache, inputs_embeds=chunk_emb
+                )
+        else:
+            chunk_ids = mx.array([prefill_ids[start:end]], dtype=mx.int32)
+            if is_last:
+                last_logits, h_chunk = model.forward_with_hidden(
+                    chunk_ids, cache=cache, indexer_caches=idx_cache
+                )
+            else:
+                h_chunk = model.model(
+                    chunk_ids, cache=cache, indexer_caches=idx_cache
+                )
+
+        if need_all_hidden:
+            hidden_chunks.append(h_chunk)
+        if not is_last:
+            mx.eval(h_chunk)
+            mx.clear_cache()
+
+    if need_all_hidden:
+        all_hidden = (
+            mx.concatenate(hidden_chunks, axis=1)
+            if len(hidden_chunks) > 1
+            else hidden_chunks[0]
+        )
+    else:
+        all_hidden = None
+    return last_logits, all_hidden
 
 
 class NemoChonkEngine:
@@ -565,28 +637,29 @@ class NemoChonkEngine:
                 idx_cache = model.make_indexer_caches()
                 prefill_ids = prompt_ids
 
-            # Prefill (async_eval so first decode overlaps with CPU)
+            # Prefill in 512-token chunks to prevent Metal activation spikes / macOS swap
             t0 = time.perf_counter()
+            fused_embeds: Optional[mx.array] = None
             if has_images and vision is not None:
                 vis_embeds = vision.encode_images(encoded.images)
+                mx.eval(vis_embeds)
+                mx.clear_cache()
                 text_embeds = model.model.embed_tokens(
                     mx.array([prefill_ids], dtype=mx.int32)
                 )
                 fused_embeds = splice_vision_embeddings(
                     prefill_ids, text_embeds, vis_embeds, vision.args.image_token_id
                 )
-                logits = model(
-                    None,
-                    cache=cache,
-                    indexer_caches=idx_cache,
-                    inputs_embeds=fused_embeds,
-                )
-            else:
-                logits = model(
-                    mx.array([prefill_ids], dtype=mx.int32),
-                    cache=cache,
-                    indexer_caches=idx_cache,
-                )
+                del vis_embeds, text_embeds
+            logits, _ = _chunked_prefill(
+                model,
+                prefill_ids,
+                fused_embeds,
+                cache,
+                idx_cache,
+                need_all_hidden=False,
+            )
+            del fused_embeds
             y = sample_next_token(logits[0, -1], params)
             if self.use_prefix_cache and not has_images and len(prompt_ids) >= 16:
                 self._prefix_cache.put(
@@ -782,31 +855,33 @@ class NemoChonkEngine:
                 mtp_cache, mtp_ic = mtp.make_cache()
                 prefill_ids = prompt_ids
 
-            # 1. Target prefill (with optional Pixtral Vision splicing) + first token
+            # 1. Target prefill in 512-token chunks (with optional Pixtral Vision) + first token
             t0 = time.perf_counter()
             fused_embeds: Optional[mx.array] = None
             if has_images and vision is not None:
                 vis_embeds = vision.encode_images(encoded.images)
+                mx.eval(vis_embeds)
+                mx.clear_cache()
                 text_embeds = model.model.embed_tokens(
                     mx.array([prefill_ids], dtype=mx.int32)
                 )
                 fused_embeds = splice_vision_embeddings(
                     prefill_ids, text_embeds, vis_embeds, vision.args.image_token_id
                 )
-                logits, hidden = model.forward_with_hidden(
-                    None,
-                    cache=cache,
-                    indexer_caches=idx_cache,
-                    inputs_embeds=fused_embeds,
-                )
-            else:
-                logits, hidden = model.forward_with_hidden(
-                    mx.array([prefill_ids], dtype=mx.int32),
-                    cache=cache,
-                    indexer_caches=idx_cache,
-                )
+                del vis_embeds, text_embeds
+
+            logits, hidden = _chunked_prefill(
+                model,
+                prefill_ids,
+                fused_embeds,
+                cache,
+                idx_cache,
+                need_all_hidden=True,
+            )
             y0 = sample_next_token(logits[0, -1], params)
             mx.eval(y0, hidden)
+            if len(prefill_ids) > PREFILL_STEP_SIZE:
+                mx.clear_cache()
             tok_0 = int(y0.item())
             t_dec = time.perf_counter()
 
@@ -913,12 +988,22 @@ class NemoChonkEngine:
                     )
                     mtp_hidden_in = hidden
 
-                cur_mtp_h = mtp(
-                    mtp_embeds_in,
-                    mtp_hidden_in,
-                    cache=mtp_cache,
-                    indexer_cache=mtp_ic,
-                )[:, -1:, :]
+                # Feed MTP in chunks for long prompts, then free all prefill tensors before decode
+                mtp_total = mtp_embeds_in.shape[1]
+                cur_mtp_h = None
+                for m_start in range(0, mtp_total, PREFILL_STEP_SIZE):
+                    m_end = min(m_start + PREFILL_STEP_SIZE, mtp_total)
+                    cur_mtp_h = mtp(
+                        mtp_embeds_in[:, m_start:m_end, :],
+                        mtp_hidden_in[:, m_start:m_end, :],
+                        cache=mtp_cache,
+                        indexer_cache=mtp_ic,
+                    )[:, -1:, :]
+                    if m_end < mtp_total:
+                        mx.eval(cur_mtp_h)
+                        mx.clear_cache()
+                assert cur_mtp_h is not None
+                mx.eval(cur_mtp_h)
 
                 # Save exact prefix checkpoint (target at len(prompt_ids), MTP at len(prompt_ids)-1)
                 if self.use_prefix_cache and not has_images and len(prompt_ids) >= 16:
@@ -933,6 +1018,9 @@ class NemoChonkEngine:
                             mtp_ic=mtp_ic,
                         )
                     )
+                del fused_embeds, hidden, mtp_embeds_in, mtp_hidden_in
+                if mtp_total > PREFILL_STEP_SIZE:
+                    mx.clear_cache()
                 last_tok = tok_0
 
                 # 3. Speculative loop
