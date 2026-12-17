@@ -2,8 +2,6 @@
 
 Day-0 Apple Silicon (**MLX**) port of **Mistral 5 Nano Preview** ([`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)) — **95.2B total parameters / 6.7B active parameters** — running at **52 tokens/sec** locally on a **64 GB MacBook Pro (M4 Pro)**.
 
-![NemoChonk 95B in MLX on Apple M4 Pro](assets/plates/plate_01_hero.png)
-
 ## Highlights
 - **52.0 tok/s** sustained decode (400 tokens) on an **Apple M4 Pro 64 GB**, **42.6 GB peak Metal RAM**, **8.7 s** load time.
 - **Full architecture from scratch in MLX**:
@@ -17,7 +15,6 @@ Day-0 Apple Silicon (**MLX**) port of **Mistral 5 Nano Preview** ([`mistralai/Ne
 - **Low-memory streaming converter** (`< 3 GB` peak RAM, `2m 47s` for 95.2B params):
   - `--mode q3-mixed` (~43.3 GB) for **64 GB Macs** (3-bit routed experts + 4-bit linears).
   - `--mode mxfp4` (~59 GB) for **96/128 GB+ Macs** (zero re-quantization — Mistral's native MXFP4 weights are 100% bit-compatible with MLX's `mxfp4`).
-- **Live Editorial Dashboard** (`dashboard/server.py`) with real-time SSE token streaming, throughput chart, and Metal memory telemetry.
 
 ## Quick Start
 
@@ -33,7 +30,7 @@ uv pip install --python .venv/bin/python -e .
 
 **Option A — Pre-converted Q3-Mixed weights (43.3 GB, ready for 64 GB Macs):**
 ```bash
-.venv/bin/python -c "from huggingface_hub import snapshot_download; snapshot_download('PAULWTCZ/NemoChonk-Nano-95B-A7B-Preview-MLX-Q3-Mixed', local_dir='models/nemochonk_q3_mixed')"
+.venv/bin/python -c "from huggingface_hub import snapshot_download; snapshot_download('PaulWCZ/NemoChonk-Nano-95B-A7B-Preview-MLX-Q3-Mixed', local_dir='models/nemochonk_q3_mixed')"
 ```
 
 **Option B — Convert directly from Mistral's official checkpoint:**
@@ -49,16 +46,12 @@ uv pip install --python .venv/bin/python -e .
 .venv/bin/python scripts/convert_nemochonk.py --src models/hf_raw --dst models/nemochonk_mxfp4 --mode mxfp4
 ```
 
-### 3. Run Inference (CLI or Live Dashboard)
+### 3. Run Inference
 ```bash
-# CLI generation
 .venv/bin/python scripts/generate.py \
   --model models/nemochonk_q3_mixed \
   --prompt "How many prime numbers are there below 100? Answer concisely." \
   --reasoning-effort low
-
-# Live web dashboard (http://127.0.0.1:8055)
-.venv/bin/python dashboard/server.py --model models/nemochonk_q3_mixed
 ```
 
 ## Benchmarks (Apple M4 Pro · 64 GB Unified Memory)

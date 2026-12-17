@@ -7,8 +7,8 @@ __pycache__/
 models/
 weights/
 *.safetensors
-reference/vllm_repo/
-reference/tekken.json
-reference/consolidated.safetensors.index.json
-reference/tensor_specs.json
-reference/hf_tree.json
+dashboard/
+assets/
+reference/
+docs/thread_x.md
+scripts/render_plates.py
