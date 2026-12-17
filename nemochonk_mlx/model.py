@@ -234,6 +234,7 @@ class MistralGDPAttention(nn.Module):
         x: mx.array,
         mask: Optional[mx.array] = None,
         cache: Optional[ArraysCache] = None,
+        verify_snapshots: Optional[List[Tuple[mx.array, mx.array]]] = None,
     ) -> mx.array:
         B, T, _ = x.shape
 
@@ -317,24 +318,42 @@ class MistralGDPAttention(nn.Module):
             and self.head_k_dim >= 32
             and self.head_k_dim % 32 == 0
         )
-        if use_metal_kernel:
-            out_exp, new_state = gated_delta_kernel(
-                q_exp, k_exp, v_exp, g_exp, beta_exp, state, None
-            )
+        delta_fn = gated_delta_kernel if use_metal_kernel else gated_delta_ops
+
+        if verify_snapshots is not None and T > 1:
+            # Record exact (conv_state, ssm_state) after each verified token t=0..T-1 for O(1) rollback
+            outs = []
+            cur_state = state
+            k_len = self.conv_kernel_size - 1
+            for t in range(T):
+                s0, s1 = t * H, (t + 1) * H
+                o_t, cur_state = delta_fn(
+                    q_exp[:, s0:s1],
+                    k_exp[:, s0:s1],
+                    v_exp[:, s0:s1],
+                    g_exp[:, s0:s1],
+                    beta_exp[:, s0:s1],
+                    cur_state,
+                    None,
+                )
+                outs.append(o_t[:, -1:, :, :] if H > 1 else o_t)
+                conv_snap_t = conv_input[:, t + 1 : t + 1 + k_len, :]
+                verify_snapshots.append((conv_snap_t, cur_state))
+            out = mx.concatenate(outs, axis=1)
+            new_state = cur_state
         else:
-            out_exp, new_state = gated_delta_ops(
+            out_exp, new_state = delta_fn(
                 q_exp, k_exp, v_exp, g_exp, beta_exp, state, None
             )
+            if H > 1:
+                out = out_exp.reshape(B, T, H, self.num_v_heads, self.head_v_dim)[
+                    :, :, -1, :, :
+                ]
+            else:
+                out = out_exp
 
         if cache is not None:
             cache[1] = new_state
-
-        if H > 1:
-            out = out_exp.reshape(B, T, H, self.num_v_heads, self.head_v_dim)[
-                :, :, -1, :, :
-            ]
-        else:
-            out = out_exp
 
         out = out.reshape(B, T, self.output_dim).astype(x.dtype)
         out = gated_group_rms_norm_metal(
@@ -516,6 +535,7 @@ class MistralLarge5DecoderLayer(nn.Module):
         mask: Optional[mx.array] = None,
         cache: Optional[Any] = None,
         indexer_cache: Optional[Dict[str, mx.array]] = None,
+        verify_snapshots: Optional[List[Tuple[mx.array, mx.array]]] = None,
     ) -> mx.array:
         attn_in = self.attention_wide_residual.read_normed(streams, self.input_layernorm)
 
@@ -526,7 +546,9 @@ class MistralLarge5DecoderLayer(nn.Module):
             )
 
         if self.spec.is_linear_attention:
-            attn_out = self.self_attn(attn_in, mask=mask, cache=cache)
+            attn_out = self.self_attn(
+                attn_in, mask=mask, cache=cache, verify_snapshots=verify_snapshots
+            )
         else:
             attn_out = self.self_attn(
                 attn_in, mask=mask, cache=cache, indexer_cache=indexer_cache
@@ -568,6 +590,7 @@ class MistralLarge5Model(nn.Module):
         inputs: mx.array,
         cache: Optional[List[Any]] = None,
         indexer_caches: Optional[List[Optional[Dict[str, mx.array]]]] = None,
+        verify_snapshots: Optional[List[Optional[List[Tuple[mx.array, mx.array]]]]] = None,
     ) -> mx.array:
         h = self.embed_tokens(inputs)
         streams = mx.broadcast_to(
@@ -579,9 +602,13 @@ class MistralLarge5Model(nn.Module):
             cache = [None] * len(self.layers)
         if indexer_caches is None:
             indexer_caches = [None] * len(self.layers)
+        if verify_snapshots is None:
+            verify_snapshots = [None] * len(self.layers)
 
-        for layer, c, ic in zip(self.layers, cache, indexer_caches):
-            streams = layer(streams, mask=None, cache=c, indexer_cache=ic)
+        for layer, c, ic, vs in zip(self.layers, cache, indexer_caches, verify_snapshots):
+            streams = layer(
+                streams, mask=None, cache=c, indexer_cache=ic, verify_snapshots=vs
+            )
 
         return self.wide_residual_readout.read_normed(streams, self.norm)
 
@@ -597,19 +624,39 @@ class Model(nn.Module):
         if not args.tie_word_embeddings:
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
+    def project_logits(self, hidden: mx.array) -> mx.array:
+        if self.args.tie_word_embeddings:
+            logits = self.model.embed_tokens.as_linear(hidden)
+        else:
+            logits = self.lm_head(hidden)
+        if self.args.unemb_logits_in_fp32:
+            logits = logits.astype(mx.float32)
+        return logits
+
+    def forward_with_hidden(
+        self,
+        inputs: mx.array,
+        cache: Optional[List[Any]] = None,
+        indexer_caches: Optional[List[Optional[Dict[str, mx.array]]]] = None,
+        verify_snapshots: Optional[List[Optional[List[Tuple[mx.array, mx.array]]]]] = None,
+    ) -> Tuple[mx.array, mx.array]:
+        hidden = self.model(
+            inputs,
+            cache=cache,
+            indexer_caches=indexer_caches,
+            verify_snapshots=verify_snapshots,
+        )
+        return self.project_logits(hidden), hidden
+
     def __call__(
         self,
         inputs: mx.array,
         cache: Optional[List[Any]] = None,
         indexer_caches: Optional[List[Optional[Dict[str, mx.array]]]] = None,
     ) -> mx.array:
-        out = self.model(inputs, cache=cache, indexer_caches=indexer_caches)
-        if self.args.tie_word_embeddings:
-            logits = self.model.embed_tokens.as_linear(out)
-        else:
-            logits = self.lm_head(out)
-        if self.args.unemb_logits_in_fp32:
-            logits = logits.astype(mx.float32)
+        logits, _ = self.forward_with_hidden(
+            inputs, cache=cache, indexer_caches=indexer_caches
+        )
         return logits
 
     def make_cache(self) -> List[Any]:

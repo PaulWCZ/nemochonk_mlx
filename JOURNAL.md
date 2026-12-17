@@ -120,3 +120,30 @@
 ### Next Optimization Levers
 - At 52 tok/s on M4 Pro (273 GB/s), we are already at **~75–80% of the memory-bandwidth ceiling**.
 - Biggest next jump: enabling Mistral's native **MTP speculative decoding (depth=3)** (already trained in the checkpoint) → potential **80–100 tok/s** locally.
+
+---
+
+## Phase 11 — Native MTP Speculative Decoding & Bandwidth Profiling (v3)
+
+Implemented Mistral 5's sequential **Multi-Token Prediction (MTP)** head (`nemochonk_mlx/mtp.py`, `scripts/convert_mtp.py`) matching the reference vLLM implementation (`MistralLarge5MTP`):
+- Single-stream Sparse MQA (with DSA Lightning Indexer) + Shortcut Latent MoE (512 experts), sharing `embed_tokens` and `lm_head` with the target model.
+- Added exact hybrid cache rollback (`rollback_hybrid_cache`): GDP linear-attention layers snapshot `(conv_state, ssm_state)` per verified token so rejected drafts roll back bit-exactly (`< 1e-4` parity), while DSA layers decrement `KVCache.offset` and trim `indexer_cache["k"]`.
+- Implemented both exact greedy verification (18-token bit-exact parity unit test passing) and exact Leviathan stochastic rejection sampling (`temperature`, `min_p`, `top_p`), with zero CPU syncs across draft steps and `mx.async_eval` overlap on the MTP refresh.
+
+### Measured M4 Pro (273 GB/s) Bandwidth Profile & MTP Depth Sweep
+
+| Operation / Mode | Measured | Notes |
+| --- | ---: | --- |
+| Target forward `T=1` (unpipelined) | 23.05 ms | 10 experts/layer |
+| Target forward `T=2` (with GDP snaps) | 28.23 ms | +5.2 ms (+22% vs T=1) |
+| Target forward `T=3` (with GDP snaps) | 33.68 ms | +10.6 ms (+46% vs T=1) |
+| Target forward `T=4` (with GDP snaps) | 39.59 ms | +16.5 ms (+72% vs T=1; ~3× distinct experts) |
+| MTP `T=1 + lm_head` | 2.70 ms | Single-layer drafter |
+| Standard decode (`--no-mtp`, 400 tok) | 49.5 tok/s | 42.57 GB peak RAM |
+| **MTP `depth=1` Q3-Mixed (`temp=0.0`)** | **54.3 tok/s** | 1.68 tok/step (`d1=66.7%`), 44.05 GB RAM |
+| **MTP `depth=1` Q3-Mixed (`temp=0.7`)** | **53.6 tok/s** | 1.72 tok/step (`d1=72.4%`), 44.03 GB RAM |
+| MTP `depth=1` MXFP4-MXFP8 (`temp=0.0`) | 52.3 tok/s | 1.62 tok/step (`d1=62.2%`), 44.37 GB RAM (dropped in favor of Q3-Mixed) |
+| MTP `depth=2` Q3-Mixed (`temp=0.0`) | 52.0 tok/s | 2.06 tok/step (`d1=66.0% d2=39.2%`) |
+| MTP `depth=3` Q3-Mixed (`temp=0.0`) | 48.5 tok/s | 2.31 tok/step (`d1=64.4% d2=40.2% d3=25.3%`) |
+
+**Key takeaway:** On 512-expert MoE models at 273 GB/s (M4 Pro), `depth=1` is the bandwidth-optimal sweet spot (+8–10% wall-clock speedup, 44.0 GB peak RAM). Higher depths (`--mtp-depth 2` / `3`) are exposed for higher-bandwidth M3/M4 Max & Ultra machines. All **19/19** pytest tests pass.

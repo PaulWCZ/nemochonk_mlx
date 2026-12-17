@@ -20,12 +20,15 @@ def main() -> None:
     parser.add_argument("--top-p", type=float, default=1.0)
     parser.add_argument("--min-p", type=float, default=0.005)
     parser.add_argument("--hide-thinking", action="store_true", help="Hide [THINK] reasoning output")
+    parser.add_argument("--no-mtp", action="store_true", help="Disable MTP speculative decoding")
+    parser.add_argument("--mtp-depth", type=int, default=1, help="MTP speculative draft depth (default: 1; use 2-3 on Ultra)")
     args = parser.parse_args()
 
     print(f"Loading model from {args.model}...")
-    engine = NemoChonkEngine(args.model)
+    engine = NemoChonkEngine(args.model, use_mtp=not args.no_mtp, mtp_depth=args.mtp_depth)
+    mtp_tag = f"MTP depth={engine.mtp_depth}" if engine.mtp_active else "MTP off"
     print(
-        f"Loaded & warmed up in {engine.load_seconds:.1f}s | "
+        f"Loaded & warmed up in {engine.load_seconds:.1f}s | {mtp_tag} | "
         f"Metal active: {engine.active_gb:.2f} GB"
     )
 
@@ -56,9 +59,14 @@ def main() -> None:
                 in_think = False
             print(ev.text, end="", flush=True)
         elif ev.kind == "done":
+            mtp_info = (
+                f" | MTP: {ev.mtp_tokens_per_step:.2f} tok/step ({ev.mtp_accept_rate * 100:.1f}% draft accept)"
+                if ev.mtp_enabled
+                else ""
+            )
             print(
                 f"\n---\nPrefill: {prefill_tps:.1f} tok/s | "
-                f"Decode: {ev.decode_tps:.1f} tok/s ({ev.completion_tokens} tokens) | "
+                f"Decode: {ev.decode_tps:.1f} tok/s ({ev.completion_tokens} tokens){mtp_info} | "
                 f"Peak Metal RAM: {ev.peak_gb:.2f} GB"
             )
         elif ev.kind == "error":

@@ -36,6 +36,7 @@ from mistral_common.protocol.instruct.tool_calls import Function, Tool
 from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
 
 from .loader import load_model
+from .mtp import MistralLarge5MTP, load_mtp_head
 
 # Tekken v15 control token IDs (verified from reference/tekken.json)
 TOOL_CALLS_TOKEN_ID = 9    # [TOOL_CALLS]
@@ -79,6 +80,30 @@ class StreamEvent:
     finish_reason: Optional[str] = None
     tool_calls: Optional[List[Dict[str, Any]]] = None
     error: Optional[str] = None
+    mtp_enabled: bool = False
+    mtp_accept_rate: float = 0.0
+    mtp_tokens_per_step: float = 1.0
+
+
+def _filtered_probs(logits: mx.array, params: SamplingParams) -> mx.array:
+    """Apply temperature, min_p, and top_p to logits and return normalized probabilities."""
+    probs = mx.softmax(logits.astype(mx.float32) / params.temperature, axis=-1)
+
+    if params.min_p > 0.0:
+        max_p = mx.max(probs, axis=-1, keepdims=True)
+        probs = mx.where(probs >= max_p * params.min_p, probs, 0.0)
+
+    if params.top_p < 1.0:
+        sorted_idx = mx.argsort(-probs, axis=-1)
+        sorted_probs = mx.take_along_axis(probs, sorted_idx, axis=-1)
+        cumsum = mx.cumsum(sorted_probs, axis=-1)
+        keep = (cumsum - sorted_probs) <= params.top_p
+        # Scatter zeroed mask back to original vocab order
+        inv_idx = mx.argsort(sorted_idx, axis=-1)
+        keep_orig = mx.take_along_axis(keep, inv_idx, axis=-1)
+        probs = mx.where(keep_orig, probs, 0.0)
+
+    return probs / mx.maximum(mx.sum(probs, axis=-1, keepdims=True), 1e-12)
 
 
 def sample_next_token(logits: mx.array, params: SamplingParams) -> mx.array:
@@ -108,6 +133,158 @@ def sample_next_token(logits: mx.array, params: SamplingParams) -> mx.array:
 
     probs = probs / mx.maximum(mx.sum(probs, axis=-1, keepdims=True), 1e-12)
     return mx.random.categorical(mx.log(mx.maximum(probs, 1e-12)))
+
+
+def rollback_hybrid_cache(
+    layer_specs,
+    cache: List[Any],
+    idx_cache: List[Optional[Dict[str, mx.array]]],
+    snaps: List[Optional[List[Any]]],
+    n_keep: int,
+    n_total: int,
+) -> None:
+    """Roll back hybrid GDP + DSA caches from `n_total` verified tokens to `n_keep`."""
+    n_drop = n_total - n_keep
+    if n_drop <= 0:
+        return
+    for spec, c, ic, s in zip(layer_specs, cache, idx_cache, snaps):
+        if spec.is_linear_attention:
+            c[0], c[1] = s[n_keep - 1]
+        else:
+            c.offset -= n_drop
+            if ic is not None and "k" in ic:
+                ic["k"] = ic["k"][:, :, : c.offset, :]
+
+
+def mtp_speculative_step(
+    model,
+    mtp: MistralLarge5MTP,
+    cache: List[Any],
+    idx_cache: List[Optional[Dict[str, mx.array]]],
+    mtp_cache,
+    mtp_ic: Dict[str, mx.array],
+    last_tok_id: int,
+    cur_mtp_h: mx.array,
+    params: SamplingParams,
+    depth: int = 3,
+):
+    """Run one depth-K MTP draft + target verify + exact hybrid cache rollback step.
+
+    Returns:
+        accepted_tokens: list of `n_accepted + 1` newly produced token IDs `[d_1..d_{n_acc}, bonus]`
+        next_last_tok_id: the bonus token (not yet committed to target cache)
+        next_mtp_h: `[1, 1, D]` MTP hidden state predicting the next draft after `bonus`
+        n_accepted: number of accepted draft tokens in `[0, depth]`
+    """
+    greedy = params.temperature <= 0.0
+    n_draft_pushed = depth - 1
+
+    # 1. Draft `depth` tokens sequentially on GPU (zero host syncs!)
+    draft_arrs: List[mx.array] = []
+    draft_probs: List[mx.array] = []
+    h_cur = cur_mtp_h
+    for step_idx in range(depth):
+        d_logits = model.project_logits(h_cur)[0, 0]
+        if greedy:
+            d_tok = mx.argmax(d_logits, axis=-1)
+        else:
+            q = _filtered_probs(d_logits, params)
+            d_tok = mx.random.categorical(mx.log(mx.maximum(q, 1e-12)))
+            draft_probs.append(q)
+        draft_arrs.append(d_tok)
+        if step_idx + 1 < depth:
+            h_cur = mtp(
+                model.model.embed_tokens(d_tok.reshape(1, 1)),
+                h_cur,
+                cache=mtp_cache,
+                indexer_cache=mtp_ic,
+            )
+
+    # 2. Verify `[last_tok, d_1, ..., d_depth]` in ONE target forward pass
+    last_arr = mx.array(last_tok_id, dtype=mx.int32)
+    verify_ids = mx.stack([last_arr, *draft_arrs]).reshape(1, depth + 1)
+    snaps = [[] if spec.is_linear_attention else None for spec in model.model.layer_specs]
+    target_logits, target_hidden = model.forward_with_hidden(
+        verify_ids,
+        cache=cache,
+        indexer_caches=idx_cache,
+        verify_snapshots=snaps,
+    )
+
+    # 3. Exact verification (greedy match or Leviathan rejection sampling)
+    if greedy:
+        target_toks = mx.argmax(target_logits[0], axis=-1)
+        mx.eval(verify_ids, target_toks, target_hidden)
+        draft_ids = verify_ids[0, 1:].tolist()
+        t_ids = target_toks.tolist()
+
+        n_accepted = 0
+        bonus_tok = t_ids[depth]
+        for i in range(depth):
+            if draft_ids[i] == t_ids[i]:
+                n_accepted += 1
+            else:
+                bonus_tok = t_ids[i]
+                break
+    else:
+        p_all = _filtered_probs(target_logits[0], params)  # [depth + 1, V]
+        q_all = mx.stack(draft_probs, axis=0)              # [depth, V]
+        d_idx = mx.stack(draft_arrs)
+        idx_row = mx.arange(depth)
+        p_d = p_all[idx_row, d_idx]
+        q_d = q_all[idx_row, d_idx]
+        u = mx.random.uniform(shape=(depth,))
+        accept_flags = u * q_d <= p_d
+        mx.eval(d_idx, accept_flags, p_all, q_all, target_hidden)
+
+        draft_ids = d_idx.tolist()
+        flags = accept_flags.tolist()
+        n_accepted = 0
+        for ok in flags:
+            if ok:
+                n_accepted += 1
+            else:
+                break
+
+        if n_accepted < depth:
+            res = mx.maximum(p_all[n_accepted] - q_all[n_accepted], 0.0)
+            res_sum = mx.sum(res)
+            if float(res_sum.item()) > 1e-12:
+                res = res / res_sum
+                bonus_arr = mx.random.categorical(mx.log(mx.maximum(res, 1e-12)))
+            else:
+                bonus_arr = mx.argmax(p_all[n_accepted], axis=-1)
+        else:
+            bonus_arr = mx.random.categorical(
+                mx.log(mx.maximum(p_all[depth], 1e-12))
+            )
+        bonus_tok = int(bonus_arr.item())
+
+    accepted_tokens = draft_ids[:n_accepted] + [bonus_tok]
+    n_keep = n_accepted + 1
+
+    # 4. Roll back target hybrid cache to `n_keep` tokens
+    rollback_hybrid_cache(
+        model.model.layer_specs, cache, idx_cache, snaps, n_keep=n_keep, n_total=depth + 1
+    )
+
+    # 5. Roll back MTP cache by `n_draft_pushed` and refresh with true target hidden states
+    if n_draft_pushed > 0:
+        mtp_cache.offset -= n_draft_pushed
+        if "k" in mtp_ic:
+            mtp_ic["k"] = mtp_ic["k"][:, :, : mtp_cache.offset, :]
+
+    accepted_arr = mx.array([accepted_tokens], dtype=mx.int32)
+    next_mtp_h = mtp(
+        model.model.embed_tokens(accepted_arr),
+        target_hidden[:, :n_keep, :],
+        cache=mtp_cache,
+        indexer_cache=mtp_ic,
+    )[:, -1:, :]
+    # Pipeline GPU MTP refresh with CPU token decoding/streaming
+    mx.async_eval(next_mtp_h)
+
+    return accepted_tokens, bonus_tok, next_mtp_h, n_accepted
 
 
 def parse_mistral_tool_calls(raw_tool_str: str) -> List[Dict[str, Any]]:
@@ -189,8 +366,16 @@ def _to_mistral_tools(tools: Optional[List[Dict[str, Any]]]) -> Optional[List[To
 class NemoChonkEngine:
     """Thread-safe MLX inference engine backed by a single dedicated Metal worker thread."""
 
-    def __init__(self, model_dir: str | Path):
+    def __init__(
+        self,
+        model_dir: str | Path,
+        use_mtp: bool = True,
+        mtp_depth: int = 1,
+    ):
         self.model_dir = Path(model_dir)
+        self.use_mtp = use_mtp
+        self.mtp_depth = max(1, int(mtp_depth))
+        self.mtp_active: bool = False
         self.load_seconds: float = 0.0
         self.active_gb: float = 0.0
         self.peak_gb: float = 0.0
@@ -215,18 +400,36 @@ class NemoChonkEngine:
                 mx.set_wired_limit(max_ws)
 
             t0 = time.time()
-            model, _ = load_model(self.model_dir)
+            model, args = load_model(self.model_dir)
+            mtp: Optional[MistralLarge5MTP] = (
+                load_mtp_head(self.model_dir, args) if self.use_mtp else None
+            )
+            self.mtp_active = mtp is not None
             self.load_seconds = time.time() - t0
             tokenizer = MistralTokenizer.from_file(str(self.model_dir / "tekken.json"))
 
-            # Pre-compile Metal shaders for both prefill (T>1) and decode (T=1)
+            # Pre-compile Metal shaders for prefill (T>1), decode (T=1), and optional MTP
             cache = model.make_cache()
             idx_cache = model.make_indexer_caches()
-            o1 = model(mx.array([[1, 2, 3, 4]], dtype=mx.int32), cache=cache, indexer_caches=idx_cache)
-            mx.eval(o1)
+            o1, h1 = model.forward_with_hidden(
+                mx.array([[1, 2, 3, 4]], dtype=mx.int32),
+                cache=cache,
+                indexer_caches=idx_cache,
+            )
+            mx.eval(o1, h1)
             o2 = model(mx.array([[5]], dtype=mx.int32), cache=cache, indexer_caches=idx_cache)
             mx.eval(o2)
-            del cache, idx_cache, o1, o2
+            if mtp is not None:
+                mc, mic = mtp.make_cache()
+                mh = mtp(
+                    model.model.embed_tokens(mx.array([[2, 3, 4, 5]], dtype=mx.int32)),
+                    h1,
+                    cache=mc,
+                    indexer_cache=mic,
+                )
+                mx.eval(mh)
+                del mc, mic, mh
+            del cache, idx_cache, o1, h1, o2
             mx.clear_cache()
 
             self.active_gb = round(mx.get_active_memory() / 1e9, 2)
@@ -242,7 +445,10 @@ class NemoChonkEngine:
             job = self._job_queue.get()
             if job is None:
                 break
-            self._run_job(model, tokenizer, job)
+            if mtp is not None:
+                self._run_job_mtp(model, mtp, tokenizer, job)
+            else:
+                self._run_job(model, tokenizer, job)
 
     def _run_job(self, model, tokenizer: MistralTokenizer, job: Dict[str, Any]) -> None:
         out_q: queue.Queue = job["out_q"]
@@ -392,7 +598,7 @@ class NemoChonkEngine:
                         )
                     )
 
-            total_dec = max(time.perf_counter() - t_dec, 1e-4)
+            total_dec = max(time.perf_counter() - (t_dec or t0), 1e-4)
             final_tps = round(max(n_gen - 1, 1) / total_dec, 1) if n_gen > 0 else 0.0
             out_q.put(
                 StreamEvent(
@@ -403,6 +609,219 @@ class NemoChonkEngine:
                     active_gb=self.active_gb,
                     peak_gb=self.peak_gb,
                     finish_reason=finish_reason,
+                )
+            )
+        except Exception as exc:
+            out_q.put(StreamEvent(kind="error", error=str(exc)))
+        finally:
+            mx.clear_cache()
+            out_q.put(None)
+
+    def _run_job_mtp(
+        self,
+        model,
+        mtp: MistralLarge5MTP,
+        tokenizer: MistralTokenizer,
+        job: Dict[str, Any],
+    ) -> None:
+        """Speculative decoding loop using the sequential MTP drafter (depth K)."""
+        out_q: queue.Queue = job["out_q"]
+        cancel: threading.Event = job["cancel"]
+        params: SamplingParams = job["params"]
+        depth = self.mtp_depth
+        try:
+            if cancel.is_set():
+                return
+
+            req = ChatCompletionRequest(
+                messages=_to_mistral_messages(job["messages"]),
+                tools=_to_mistral_tools(job.get("tools")),
+                reasoning_effort=params.reasoning_effort,
+            )
+            prompt_ids = tokenizer.encode_chat_completion(req).tokens
+            eos_id = tokenizer.instruct_tokenizer.tokenizer.eos_id
+
+            cache = model.make_cache()
+            idx_cache = model.make_indexer_caches()
+            mtp_cache, mtp_ic = mtp.make_cache()
+
+            # 1. Target prefill + first token
+            t0 = time.perf_counter()
+            logits, hidden = model.forward_with_hidden(
+                mx.array([prompt_ids], dtype=mx.int32),
+                cache=cache,
+                indexer_caches=idx_cache,
+            )
+            y0 = sample_next_token(logits[0, -1], params)
+            mx.eval(y0, hidden)
+            tok_0 = int(y0.item())
+            t_dec = time.perf_counter()
+
+            prefill_s = max(t_dec - t0, 1e-4)
+            self.active_gb = round(mx.get_active_memory() / 1e9, 2)
+            self.peak_gb = round(mx.get_peak_memory() / 1e9, 2)
+            out_q.put(
+                StreamEvent(
+                    kind="prefill",
+                    prompt_tokens=len(prompt_ids),
+                    prefill_tps=round(len(prompt_ids) / prefill_s, 1),
+                    active_gb=self.active_gb,
+                    peak_gb=self.peak_gb,
+                    mtp_enabled=True,
+                )
+            )
+
+            n_gen = 0
+            in_think = False
+            in_tool = False
+            tool_buf = ""
+            text_tail = ""
+            finish_reason = "length"
+            win_events: deque[tuple[float, int]] = deque(maxlen=10)
+            win_events.append((t_dec, 0))
+            total_steps = 0
+            total_drafted = 0
+            total_accepted = 0
+
+            def emit_token(tid: int, now: float) -> bool:
+                """Emit one token; return True to keep generating, False to stop."""
+                nonlocal n_gen, in_think, in_tool, tool_buf, text_tail, finish_reason
+                if tid == eos_id:
+                    finish_reason = "stop"
+                    return False
+
+                n_gen += 1
+                if tid == THINK_START_TOKEN_ID:
+                    in_think = True
+                    return n_gen < params.max_tokens
+                if tid == THINK_END_TOKEN_ID:
+                    in_think = False
+                    return n_gen < params.max_tokens
+                if tid == TOOL_CALLS_TOKEN_ID:
+                    in_tool = True
+                    return n_gen < params.max_tokens
+
+                piece = tokenizer.decode([tid])
+                if in_tool:
+                    tool_buf += piece
+                    return n_gen < params.max_tokens
+
+                elapsed = now - t_dec
+                avg_tps = (n_gen - 1) / elapsed if (n_gen > 1 and elapsed > 1e-3) else 0.0
+                if len(win_events) >= 2 and (now - win_events[0][0]) > 1e-3:
+                    inst_tps = (n_gen - win_events[0][1]) / (now - win_events[0][0])
+                else:
+                    inst_tps = avg_tps
+
+                if (n_gen & 15) == 0:
+                    self.active_gb = round(mx.get_active_memory() / 1e9, 2)
+                    self.peak_gb = round(mx.get_peak_memory() / 1e9, 2)
+
+                out_q.put(
+                    StreamEvent(
+                        kind="thinking" if in_think else "text",
+                        text=piece,
+                        prompt_tokens=len(prompt_ids),
+                        completion_tokens=n_gen,
+                        decode_tps=round(min(avg_tps, 400.0), 1),
+                        inst_tps=round(min(inst_tps, 400.0), 1),
+                        active_gb=self.active_gb,
+                        peak_gb=self.peak_gb,
+                        mtp_enabled=True,
+                    )
+                )
+
+                if not in_think and params.stop:
+                    text_tail = (text_tail + piece)[-64:]
+                    if any(s in text_tail for s in params.stop):
+                        finish_reason = "stop"
+                        return False
+
+                return n_gen < params.max_tokens
+
+            # Emit first token
+            keep_going = emit_token(tok_0, t_dec)
+
+            # 2. Prefill MTP cache with shifted prompt `[p_1..p_{L-1}, tok_0]` + `hidden`
+            if keep_going and not cancel.is_set():
+                mtp_prefill_ids = mx.array([prompt_ids[1:] + [tok_0]], dtype=mx.int32)
+                cur_mtp_h = mtp(
+                    model.model.embed_tokens(mtp_prefill_ids),
+                    hidden,
+                    cache=mtp_cache,
+                    indexer_cache=mtp_ic,
+                )[:, -1:, :]
+                last_tok = tok_0
+
+                # 3. Speculative loop
+                while keep_going:
+                    if cancel.is_set():
+                        finish_reason = "cancelled"
+                        break
+
+                    step_depth = min(depth, max(1, params.max_tokens - n_gen))
+                    accepted_tokens, last_tok, cur_mtp_h, n_acc = mtp_speculative_step(
+                        model=model,
+                        mtp=mtp,
+                        cache=cache,
+                        idx_cache=idx_cache,
+                        mtp_cache=mtp_cache,
+                        mtp_ic=mtp_ic,
+                        last_tok_id=last_tok,
+                        cur_mtp_h=cur_mtp_h,
+                        params=params,
+                        depth=step_depth,
+                    )
+                    total_steps += 1
+                    total_drafted += step_depth
+                    total_accepted += n_acc
+                    now = time.perf_counter()
+                    win_events.append((now, n_gen + len(accepted_tokens)))
+
+                    for tid in accepted_tokens:
+                        if not emit_token(tid, now):
+                            keep_going = False
+                            break
+
+            mx.synchronize()
+            if tool_buf:
+                parsed_calls = parse_mistral_tool_calls(tool_buf)
+                if parsed_calls:
+                    finish_reason = "tool_calls"
+                    out_q.put(
+                        StreamEvent(
+                            kind="tool_calls",
+                            tool_calls=parsed_calls,
+                            prompt_tokens=len(prompt_ids),
+                            completion_tokens=n_gen,
+                            mtp_enabled=True,
+                        )
+                    )
+
+            total_dec = max(time.perf_counter() - t_dec, 1e-4)
+            final_tps = round(max(n_gen - 1, 1) / total_dec, 1) if n_gen > 0 else 0.0
+            accept_rate = (
+                round(total_accepted / total_drafted, 3) if total_drafted > 0 else 0.0
+            )
+            toks_per_step = (
+                round((total_accepted + total_steps) / total_steps, 2)
+                if total_steps > 0
+                else 1.0
+            )
+            self.active_gb = round(mx.get_active_memory() / 1e9, 2)
+            self.peak_gb = round(mx.get_peak_memory() / 1e9, 2)
+            out_q.put(
+                StreamEvent(
+                    kind="done",
+                    prompt_tokens=len(prompt_ids),
+                    completion_tokens=n_gen,
+                    decode_tps=final_tps,
+                    active_gb=self.active_gb,
+                    peak_gb=self.peak_gb,
+                    finish_reason=finish_reason,
+                    mtp_enabled=True,
+                    mtp_accept_rate=accept_rate,
+                    mtp_tokens_per_step=toks_per_step,
                 )
             )
         except Exception as exc:

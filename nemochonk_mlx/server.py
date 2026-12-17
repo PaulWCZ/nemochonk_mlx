@@ -503,12 +503,15 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8080, help="Listen port (default: 8080)")
     parser.add_argument("--model-id", type=str, default=DEFAULT_MODEL_ID)
     parser.add_argument("--api-key", type=str, default=None, help="Optional Bearer / x-api-key secret")
+    parser.add_argument("--no-mtp", action="store_true", help="Disable MTP speculative decoding")
+    parser.add_argument("--mtp-depth", type=int, default=1, help="MTP speculative draft depth (default: 1; use 2-3 on Ultra)")
     args = parser.parse_args()
 
     print(f"Loading NemoChonk MLX from {args.model}...")
-    engine = NemoChonkEngine(args.model)
+    engine = NemoChonkEngine(args.model, use_mtp=not args.no_mtp, mtp_depth=args.mtp_depth)
+    mtp_tag = f"MTP depth={engine.mtp_depth}" if engine.mtp_active else "MTP off"
     print(
-        f"Loaded & warmed up in {engine.load_seconds:.1f}s | "
+        f"Loaded & warmed up in {engine.load_seconds:.1f}s | {mtp_tag} | "
         f"Metal active: {engine.active_gb:.2f} GB"
     )
     print(f"OpenAI API    : http://{args.host}:{args.port}/v1/chat/completions")
