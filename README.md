@@ -33,9 +33,9 @@ uv pip install --python .venv/bin/python -e .
 
 ### 2. Download Weights (64 GB Mac Ready) or Convert Yourself
 
-**Option A — Pre-converted Q3-Mixed weights (43.3 GB):**
+**Option A — Pre-converted Q3-Mixed + Vision + MTP weights (45.7 GB):**
 ```bash
-.venv/bin/python -c "from huggingface_hub import snapshot_download; snapshot_download('PaulWCZ/NemoChonk-Nano-95B-A7B-Preview-MLX-Q3-Mixed', local_dir='models/nemochonk_q3_mixed')"
+.venv/bin/python -c "from huggingface_hub import snapshot_download; snapshot_download('PaulWCZ/NemoChonk-Nano-95B-A7B-Preview-MLX-Q3-Mixed-Vision-MTP', local_dir='models/nemochonk_q3_mixed')"
 ```
 
 **Option B — Convert directly from Mistral's official checkpoint:**
