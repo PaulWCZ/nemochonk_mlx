@@ -2,7 +2,7 @@
 
 Day-0 Apple Silicon (**MLX**) port of **Mistral 5 Nano Preview** ([`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)) — **95.2B total parameters / 6.7B active parameters** — running locally with **text + Pixtral Vision**, **native MTP speculative decoding**, **hybrid GDP+DSA prefix caching**, and **fused Metal kernels** at **56–58 tokens/sec** decode on a **64 GB MacBook Pro (M4 Pro)**.
 
-Includes a **production-ready local API server** compatible with both **OpenAI** (Cursor, Cline, Roo Code, OpenAI SDK) and **Anthropic Messages** (**Claude Code**, including screenshots/images).
+Includes a **production-ready local API server** compatible with **OpenAI Chat Completions** (`/v1/chat/completions`), **OpenAI Responses** (`/v1/responses` for Codex CLI & OpenCode), and **Anthropic Messages** (`/v1/messages` for **Claude Code**, including screenshots/images).
 
 ## Highlights
 - **56.2–57.7 tok/s** decode with **fused Metal GDP `H=3` + MTP speculative decoding** (**49.5–52.0 tok/s** without MTP), **2,300+ tok/s** warm multi-turn prefix-cached prefill (**5.9× faster**), **44.8 GB active / 45.0–47.9 GB peak Metal RAM** on **Apple M4 Pro 64 GB**.
@@ -11,10 +11,11 @@ Includes a **production-ready local API server** compatible with both **OpenAI**
   - `nemochonk_mlx/model.py` — pure MLX implementation of all 40 hybrid blocks (32 GDP `H=3` + 8 NoPE DSA + 28 Shortcut Latent MoE + 3-stream Wide Residuals).
   - `nemochonk_mlx/kernels.py` — fused custom Metal kernels (`gdp_householder` `H=3` **1.67×** at T=1 / **1.32×** at T=4, `clamped_relu2` **1.62×**, `wide_residual_read_rmsnorm` **1.14×**, `gated_group_rms_norm` **1.06×**) with cached scalar buffers & zero shape-dependent shader recompilation.
   - `nemochonk_mlx/mtp.py` — native sequential **Multi-Token Prediction (MTP)** drafter (depth 1–3) with exact hybrid GDP+DSA cache rollback and exact greedy + Leviathan rejection sampling.
-  - `nemochonk_mlx/prefix_cache.py` — bounded LRU **Hybrid Prefix Cache** (`GDP + DSA + MTP`) with `< 1e-4` exact parity across multi-turn conversations.
+  - `nemochonk_mlx/hardware.py` — Apple Silicon hardware-aware auto-tuning (Pro → `depth=1`, Max → `depth=2`, Ultra → `depth=3`) & macOS Jetsam memory guardrail.
+  - `nemochonk_mlx/prefix_cache.py` — bounded LRU **Hybrid Prefix Cache** (`GDP + DSA + MTP`, BF16 & 8-bit quantized KV) with `< 1e-4` exact parity across multi-turn conversations.
   - `nemochonk_mlx/vision.py` — 30-layer Pixtral Vision Tower + embedding splicing.
-  - `nemochonk_mlx/engine.py` — single-thread Metal worker engine (`NemoChonkEngine`) with `mx.async_eval` GPU/CPU pipelining, Tekken v15 `[THINK]` / `[TOOL_CALLS]` parsing, and instant cancellation.
-  - `nemochonk_mlx/server.py` — secure local server exposing `/v1/chat/completions` (OpenAI) and `/v1/messages` (Anthropic / Claude Code).
+  - `nemochonk_mlx/engine.py` — single-thread Metal worker engine (`NemoChonkEngine`) with 8-bit DSA KV cache (2× lower long-context RAM), `mx.async_eval` GPU/CPU pipelining, Tekken v15 `[THINK]` / `[TOOL_CALLS]` parsing, and instant cancellation.
+  - `nemochonk_mlx/server.py` — secure local server exposing `/v1/chat/completions`, `/v1/responses` (Codex / OpenCode), and `/v1/messages` (Anthropic / Claude Code).
 - **Low-memory streaming converter** (`< 3 GB` peak RAM, `2m 47s` for 95.2B params):
   - `--mode q3-mixed` (~43.3 GB) — **64 GB Macs** (3-bit routed experts + 4-bit fused trunk).
   - `--mode mxfp4-mxfp8` (~55 GB) — **96/128 GB Macs** (native MXFP4 experts + MXFP8 trunk).
@@ -104,7 +105,7 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=local claude --model 
 ```bash
 .venv/bin/pytest -v
 ```
-All **23/23 tests pass** on Metal GPU (model parity, all custom Metal kernels including fused GDP `H=3`, MTP exact greedy parity + hybrid rollback + Leviathan rejection sampling, hybrid GDP+DSA+MTP prefix caching, Pixtral Vision + embedding splicing, 60,861 HF key mapping, all 4 converter presets, OpenAI & Anthropic/Claude Code SSE endpoints).
+All **26/26 tests pass** on Metal GPU (model parity, all custom Metal kernels including fused GDP `H=3`, MTP exact greedy parity + hybrid rollback + Leviathan rejection sampling, hybrid GDP+DSA+MTP prefix caching, 8-bit DSA KV cache dense & sparse gather, hardware auto-tuning, Pixtral Vision + embedding splicing, 60,861 HF key mapping, all 4 converter presets, OpenAI Chat/Responses & Anthropic/Claude Code SSE endpoints).
 
 ## Documentation
 - [JOURNAL.md](JOURNAL.md) — Chronological engineering log.

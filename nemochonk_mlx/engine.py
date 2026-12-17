@@ -39,6 +39,7 @@ from mistral_common.protocol.instruct.request import ChatCompletionRequest
 from mistral_common.protocol.instruct.tool_calls import Function, Tool
 from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
 
+from .hardware import HardwareProfile, detect_hardware_profile, enforce_jetsam_guardrail
 from .loader import load_model
 from .mtp import MistralLarge5MTP, load_mtp_head
 from .prefix_cache import (
@@ -424,16 +425,25 @@ class NemoChonkEngine:
         self,
         model_dir: str | Path,
         use_mtp: bool = True,
-        mtp_depth: int = 1,
+        mtp_depth: Optional[int] = None,
         use_prefix_cache: bool = True,
         use_vision: bool = True,
+        kv_bits: Optional[int] = 8,
     ):
         self.model_dir = Path(model_dir)
+        self.hardware: HardwareProfile = detect_hardware_profile()
         self.use_mtp = use_mtp
-        self.mtp_depth = max(1, int(mtp_depth))
+        self.mtp_depth = (
+            max(1, int(mtp_depth))
+            if mtp_depth is not None
+            else self.hardware.recommended_mtp_depth
+        )
+        self.kv_bits = kv_bits
         self.use_prefix_cache = use_prefix_cache
         self.use_vision = use_vision
-        self._prefix_cache = HybridPrefixCache(max_entries=2)
+        self._prefix_cache = HybridPrefixCache(
+            max_entries=self.hardware.recommended_prefix_slots
+        )
         self.mtp_active: bool = False
         self.vision_active: bool = False
         self.load_seconds: float = 0.0
@@ -509,6 +519,7 @@ class NemoChonkEngine:
             job = self._job_queue.get()
             if job is None:
                 break
+            enforce_jetsam_guardrail(self._prefix_cache, self.hardware)
             if mtp is not None:
                 self._run_job_mtp(model, mtp, vision, tokenizer, job)
             else:
@@ -550,7 +561,7 @@ class NemoChonkEngine:
                 )
                 prefill_ids = prompt_ids[cached_prefix:]
             else:
-                cache = model.make_cache()
+                cache = model.make_cache(kv_bits=self.kv_bits)
                 idx_cache = model.make_indexer_caches()
                 prefill_ids = prompt_ids
 
@@ -766,7 +777,7 @@ class NemoChonkEngine:
                 prefill_ids = prompt_ids[cached_prefix:]
             else:
                 cached_prefix = 0
-                cache = model.make_cache()
+                cache = model.make_cache(kv_bits=self.kv_bits)
                 idx_cache = model.make_indexer_caches()
                 mtp_cache, mtp_ic = mtp.make_cache()
                 prefill_ids = prompt_ids

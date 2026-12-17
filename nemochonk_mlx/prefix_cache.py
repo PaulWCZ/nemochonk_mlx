@@ -14,14 +14,16 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 import mlx.core as mx
-from mlx_lm.models.cache import ArraysCache, KVCache
+from mlx_lm.models.cache import ArraysCache, KVCache, QuantizedKVCache
 
 
 @dataclass
 class _KVCacheSnap:
-    keys: Optional[mx.array]
-    values: Optional[mx.array]
+    keys: Any
+    values: Any
     offset: int
+    bits: Optional[int] = None
+    group_size: int = 64
 
 
 @dataclass
@@ -34,10 +36,25 @@ class PrefixSnapshot:
     mtp_ic_k: Optional[mx.array] = None
 
 
-def _snapshot_kv(c: KVCache, trim_to: Optional[int] = None) -> _KVCacheSnap:
+def _snapshot_kv(c: Any, trim_to: Optional[int] = None) -> _KVCacheSnap:
     off = c.offset if trim_to is None else min(c.offset, trim_to)
+    is_q = isinstance(c, QuantizedKVCache)
     if c.keys is None or off <= 0:
-        return _KVCacheSnap(keys=None, values=None, offset=0)
+        return _KVCacheSnap(
+            keys=None,
+            values=None,
+            offset=0,
+            bits=c.bits if is_q else None,
+            group_size=c.group_size if is_q else 64,
+        )
+    if is_q:
+        return _KVCacheSnap(
+            keys=tuple(mx.array(x[..., :off, :]) for x in c.keys),
+            values=tuple(mx.array(x[..., :off, :]) for x in c.values),
+            offset=off,
+            bits=c.bits,
+            group_size=c.group_size,
+        )
     # Slice tightly to `off` so cached snapshots don't hold padded allocation chunks
     return _KVCacheSnap(
         keys=mx.array(c.keys[..., :off, :]),
@@ -46,7 +63,14 @@ def _snapshot_kv(c: KVCache, trim_to: Optional[int] = None) -> _KVCacheSnap:
     )
 
 
-def _restore_kv(snap: _KVCacheSnap) -> KVCache:
+def _restore_kv(snap: _KVCacheSnap) -> Any:
+    if snap.bits is not None:
+        c = QuantizedKVCache(group_size=snap.group_size, bits=snap.bits)
+        if snap.keys is not None and snap.offset > 0:
+            c.keys = tuple(mx.array(x) for x in snap.keys)
+            c.values = tuple(mx.array(x) for x in snap.values)
+            c.offset = snap.offset
+        return c
     c = KVCache()
     if snap.keys is not None and snap.offset > 0:
         c.keys = mx.array(snap.keys)

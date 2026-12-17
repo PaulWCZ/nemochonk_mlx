@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.models.cache import ArraysCache, KVCache
+from mlx_lm.models.cache import ArraysCache, KVCache, QuantizedKVCache
 from mlx_lm.models.gated_delta import (
     compute_g,
     compute_lower_bound_g,
@@ -476,6 +476,7 @@ class MistralSparseMQAAttention(nn.Module):
         k = k.reshape(B, T, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
         v = v.reshape(B, T, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
 
+        is_quant_kv = isinstance(cache, QuantizedKVCache)
         if cache is not None:
             k, v = cache.update_and_fetch(k, v)
 
@@ -486,18 +487,33 @@ class MistralSparseMQAAttention(nn.Module):
             if indexer_cache is not None:
                 indexer_cache["k"] = new_k
 
-        S = k.shape[2]
+        S = k[0].shape[2] if is_quant_kv else k.shape[2]
         if topk_idx is None:
+            if is_quant_kv:
+                k = mx.dequantize(*k, group_size=cache.group_size, bits=cache.bits)
+                v = mx.dequantize(*v, group_size=cache.group_size, bits=cache.bits)
             attn_mask = mask if mask is not None else ("causal" if T > 1 else None)
             out = mx.fast.scaled_dot_product_attention(
                 q, k, v, scale=self.scale, mask=attn_mask
             )
         else:
-            k_flat = k[:, 0]
-            v_flat = v[:, 0]
             b_idx = mx.arange(B)[:, None, None]
-            k_sel = k_flat[b_idx, topk_idx]  # [B, T, topk, D]
-            v_sel = v_flat[b_idx, topk_idx]
+            if is_quant_kv:
+                def _gather_dequant(q_tup):
+                    w, sc, bi = q_tup
+                    return mx.dequantize(
+                        w[:, 0][b_idx, topk_idx],
+                        sc[:, 0][b_idx, topk_idx],
+                        bi[:, 0][b_idx, topk_idx],
+                        group_size=cache.group_size,
+                        bits=cache.bits,
+                    )
+
+                k_sel = _gather_dequant(k)
+                v_sel = _gather_dequant(v)
+            else:
+                k_sel = k[:, 0][b_idx, topk_idx]  # [B, T, topk, D]
+                v_sel = v[:, 0][b_idx, topk_idx]
             q_t = q.transpose(0, 2, 1, 3)  # [B, T, H, D]
             scores = (q_t @ k_sel.swapaxes(-1, -2)) * self.scale
             q_pos = mx.arange(S - T, S)[None, :, None]
@@ -680,11 +696,15 @@ class Model(nn.Module):
         )
         return logits
 
-    def make_cache(self) -> List[Any]:
+    def make_cache(
+        self, kv_bits: Optional[int] = None, kv_group_size: int = 64
+    ) -> List[Any]:
         caches = []
         for spec in self.model.layer_specs:
             if spec.is_linear_attention:
                 caches.append(ArraysCache(size=2))
+            elif kv_bits is not None:
+                caches.append(QuantizedKVCache(group_size=kv_group_size, bits=kv_bits))
             else:
                 caches.append(KVCache())
         return caches

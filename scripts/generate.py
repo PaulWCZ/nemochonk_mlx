@@ -22,11 +22,17 @@ def main() -> None:
     parser.add_argument("--image", type=Path, default=None, help="Optional image path for multimodal vision input")
     parser.add_argument("--hide-thinking", action="store_true", help="Hide [THINK] reasoning output")
     parser.add_argument("--no-mtp", action="store_true", help="Disable MTP speculative decoding")
-    parser.add_argument("--mtp-depth", type=int, default=1, help="MTP speculative draft depth (default: 1; use 2-3 on Ultra)")
+    parser.add_argument("--mtp-depth", type=int, default=None, help="MTP draft depth (default: auto by Apple Silicon tier)")
+    parser.add_argument("--kv-bits", type=int, default=8, help="DSA KV cache bits (8 or 0 for BF16)")
     args = parser.parse_args()
 
     print(f"Loading model from {args.model}...")
-    engine = NemoChonkEngine(args.model, use_mtp=not args.no_mtp, mtp_depth=args.mtp_depth)
+    engine = NemoChonkEngine(
+        args.model,
+        use_mtp=not args.no_mtp,
+        mtp_depth=args.mtp_depth,
+        kv_bits=args.kv_bits if args.kv_bits > 0 else None,
+    )
     mtp_tag = f"MTP depth={engine.mtp_depth}" if engine.mtp_active else "MTP off"
     vis_tag = "Vision on" if engine.vision_active else "Vision off"
     print(

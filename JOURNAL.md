@@ -164,3 +164,12 @@ Implemented three zero-quality-loss upgrades:
    - Converted all 276 vision tensors (`patch_conv`, 30 ViT blocks with 2D RoPE, channel-major 2×2 `PatchMerger`, GeLU-approx VL adapter) to **0.94 GB (4-bit affine)**.
    - Wired into `NemoChonkEngine`, OpenAI `image_url`, Anthropic/Claude Code `image` blocks, and CLI `--image`. Verified accurate OCR on a real dashboard screenshot (`1097 tok @ 172.0 tok/s`, decode `57.7 tok/s`, peak RAM `47.86 GB`).
 4. Raised default `max_tokens` to **16,384** (ceiling `131,072`) for long-horizon tasks. All **23/23** pytest tests pass.
+
+---
+
+## Phase 13 — Hardware Auto-Tuning, Jetsam Guardrail, 8-bit DSA KV Cache & OpenAI `/v1/responses` (v5)
+
+- **Hardware-aware auto-tuning & macOS Jetsam guardrail** (`nemochonk_mlx/hardware.py`): reads `mx.device_info()` at startup to pick bandwidth-optimal `mtp_depth` (`1` on Pro/Base, `2` on Max, `3` on Ultra) and prefix-cache slots (`1/2/4` by RAM tier), and automatically evicts prefix snapshots when active Metal memory approaches 88% of `max_recommended_working_set_size`.
+- **8-bit Quantized DSA KV Cache** (`QuantizedKVCache(group_size=64, bits=8)`, enabled by default via `--kv-bits 8`): cuts long-context KV cache memory by 2× on the 8 DSA layers while gathering only the `top-2048` selected indices in 8-bit before dequantizing (`O(1)` compute at arbitrary context length), with full `HybridPrefixCache` snapshot/restore support.
+- **OpenAI `/v1/responses` API** (`nemochonk_mlx/server.py`): full sync + SSE streaming (`response.created`, `response.reasoning_summary_text.delta`, `response.output_text.delta`, `response.completed`) for Codex CLI & OpenCode.
+- All **26/26** pytest tests pass.

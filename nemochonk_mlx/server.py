@@ -203,6 +203,8 @@ def make_handler(
 
             if self.path == "/v1/chat/completions":
                 self._handle_openai_chat(body)
+            elif self.path == "/v1/responses":
+                self._handle_openai_responses(body)
             elif self.path == "/v1/messages":
                 self._handle_anthropic_messages(body)
             else:
@@ -216,14 +218,17 @@ def make_handler(
             if isinstance(stop_raw, str):
                 stop_raw = [stop_raw]
             effort = body.get("reasoning_effort") or "high"
+            if isinstance(body.get("reasoning"), dict) and body["reasoning"].get("effort"):
+                effort = body["reasoning"]["effort"]
             if isinstance(body.get("thinking"), dict) and body["thinking"].get("type") == "disabled":
                 effort = "low"
+            max_toks = body.get("max_tokens") or body.get("max_output_tokens") or 16384
             try:
                 params = SamplingParams(
                     temperature=float(body.get("temperature", 1.0)),
                     top_p=float(body.get("top_p", 1.0)),
                     min_p=float(body.get("min_p", 0.005)),
-                    max_tokens=int(body.get("max_tokens", 2048)),
+                    max_tokens=int(max_toks),
                     reasoning_effort=effort,
                     stop=list(stop_raw),
                 )
@@ -497,12 +502,190 @@ def make_handler(
                 "usage": {"input_tokens": prompt_toks, "output_tokens": comp_toks},
             })
 
+        # ---------------- OpenAI /v1/responses (Codex / OpenCode) ----------------
+        def _handle_openai_responses(self, body: Dict[str, Any]) -> None:
+            raw_input = body.get("input")
+            messages: List[Dict[str, Any]] = []
+            instructions = body.get("instructions")
+            if isinstance(instructions, str) and instructions.strip():
+                messages.append({"role": "system", "content": instructions})
+
+            if isinstance(raw_input, str) and raw_input.strip():
+                messages.append({"role": "user", "content": raw_input})
+            elif isinstance(raw_input, list):
+                for item in raw_input:
+                    if isinstance(item, str):
+                        messages.append({"role": "user", "content": item})
+                    elif isinstance(item, dict):
+                        role = item.get("role", "user")
+                        content = item.get("content", "")
+                        if isinstance(content, list):
+                            norm_blks = []
+                            for b in content:
+                                if not isinstance(b, dict):
+                                    continue
+                                bt = b.get("type")
+                                if bt in ("input_text", "output_text", "text"):
+                                    norm_blks.append({"type": "text", "text": b.get("text", "")})
+                                elif bt == "input_image" and b.get("image_url"):
+                                    norm_blks.append({"type": "image_url", "image_url": {"url": b["image_url"]}})
+                            messages.append({"role": role, "content": norm_blks})
+                        else:
+                            messages.append({"role": role, "content": str(content)})
+
+            if not messages:
+                self._send_json(
+                    {"error": {"message": "Missing or empty 'input'", "type": "invalid_request_error"}},
+                    status=400,
+                )
+                return
+
+            params = self._parse_params(body)
+            if params is None:
+                return
+
+            tools = body.get("tools")
+            stream = bool(body.get("stream", False))
+            resp_id = f"resp_{uuid.uuid4().hex[:20]}"
+            msg_item_id = f"msg_{uuid.uuid4().hex[:16]}"
+            created_at = int(time.time())
+            cancel = threading.Event()
+
+            if stream:
+                self._start_sse()
+                if not self._write_sse(
+                    json.dumps({
+                        "type": "response.created",
+                        "response": {
+                            "id": resp_id,
+                            "object": "response",
+                            "created_at": created_at,
+                            "status": "in_progress",
+                            "model": model_id,
+                            "output": [],
+                        },
+                    }),
+                    event="response.created",
+                ):
+                    cancel.set()
+                    return
+
+                text_parts: List[str] = []
+                prompt_toks = 0
+                comp_toks = 0
+                for ev in engine.stream_chat(messages, params=params, tools=tools, cancel=cancel):
+                    if ev.kind == "thinking":
+                        if not self._write_sse(
+                            json.dumps({
+                                "type": "response.reasoning_summary_text.delta",
+                                "delta": ev.text,
+                            }),
+                            event="response.reasoning_summary_text.delta",
+                        ):
+                            cancel.set()
+                            return
+                    elif ev.kind == "text":
+                        text_parts.append(ev.text)
+                        if not self._write_sse(
+                            json.dumps({
+                                "type": "response.output_text.delta",
+                                "item_id": msg_item_id,
+                                "output_index": 0,
+                                "content_index": 0,
+                                "delta": ev.text,
+                            }),
+                            event="response.output_text.delta",
+                        ):
+                            cancel.set()
+                            return
+                    elif ev.kind == "done":
+                        prompt_toks = ev.prompt_tokens
+                        comp_toks = ev.completion_tokens
+                        full_text = "".join(text_parts)
+                        self._write_sse(
+                            json.dumps({
+                                "type": "response.completed",
+                                "response": {
+                                    "id": resp_id,
+                                    "object": "response",
+                                    "created_at": created_at,
+                                    "status": "completed",
+                                    "model": model_id,
+                                    "output_text": full_text,
+                                    "output": [{
+                                        "id": msg_item_id,
+                                        "type": "message",
+                                        "role": "assistant",
+                                        "status": "completed",
+                                        "content": [{"type": "output_text", "text": full_text}],
+                                    }],
+                                    "usage": {
+                                        "input_tokens": prompt_toks,
+                                        "output_tokens": comp_toks,
+                                        "total_tokens": prompt_toks + comp_toks,
+                                    },
+                                },
+                            }),
+                            event="response.completed",
+                        )
+                        return
+                return
+
+            text_parts = []
+            think_parts: List[str] = []
+            prompt_toks = 0
+            comp_toks = 0
+            for ev in engine.stream_chat(messages, params=params, tools=tools, cancel=cancel):
+                if ev.kind == "thinking":
+                    think_parts.append(ev.text)
+                elif ev.kind == "text":
+                    text_parts.append(ev.text)
+                elif ev.kind == "done":
+                    prompt_toks = ev.prompt_tokens
+                    comp_toks = ev.completion_tokens
+                elif ev.kind == "error":
+                    self._send_json(
+                        {"error": {"message": "Inference error", "type": "server_error"}},
+                        status=500,
+                    )
+                    return
+
+            full_text = "".join(text_parts)
+            output_items: List[Dict[str, Any]] = []
+            if think_parts:
+                output_items.append({
+                    "id": f"rs_{uuid.uuid4().hex[:16]}",
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "".join(think_parts)}],
+                })
+            output_items.append({
+                "id": msg_item_id,
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": full_text}],
+            })
+            self._send_json({
+                "id": resp_id,
+                "object": "response",
+                "created_at": created_at,
+                "status": "completed",
+                "model": model_id,
+                "output_text": full_text,
+                "output": output_items,
+                "usage": {
+                    "input_tokens": prompt_toks,
+                    "output_tokens": comp_toks,
+                    "total_tokens": prompt_toks + comp_toks,
+                },
+            })
+
     return APIServerHandler
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Serve NemoChonk-95B MLX with OpenAI & Anthropic (Claude Code) APIs"
+        description="Serve NemoChonk-95B MLX with OpenAI & Anthropic (Claude Code / Codex) APIs"
     )
     parser.add_argument("--model", type=Path, required=True, help="Converted MLX model dir")
     parser.add_argument("--host", type=str, default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
@@ -510,18 +693,28 @@ def main() -> None:
     parser.add_argument("--model-id", type=str, default=DEFAULT_MODEL_ID)
     parser.add_argument("--api-key", type=str, default=None, help="Optional Bearer / x-api-key secret")
     parser.add_argument("--no-mtp", action="store_true", help="Disable MTP speculative decoding")
-    parser.add_argument("--mtp-depth", type=int, default=1, help="MTP speculative draft depth (default: 1; use 2-3 on Ultra)")
+    parser.add_argument("--mtp-depth", type=int, default=None, help="MTP draft depth (default: auto by Apple Silicon tier)")
+    parser.add_argument("--kv-bits", type=int, default=8, help="DSA KV cache quantization bits (8 or 0 for BF16)")
     args = parser.parse_args()
 
     print(f"Loading NemoChonk MLX from {args.model}...")
-    engine = NemoChonkEngine(args.model, use_mtp=not args.no_mtp, mtp_depth=args.mtp_depth)
-    mtp_tag = f"MTP depth={engine.mtp_depth}" if engine.mtp_active else "MTP off"
-    print(
-        f"Loaded & warmed up in {engine.load_seconds:.1f}s | {mtp_tag} | "
-        f"Metal active: {engine.active_gb:.2f} GB"
+    engine = NemoChonkEngine(
+        args.model,
+        use_mtp=not args.no_mtp,
+        mtp_depth=args.mtp_depth,
+        kv_bits=args.kv_bits if args.kv_bits > 0 else None,
     )
-    print(f"OpenAI API    : http://{args.host}:{args.port}/v1/chat/completions")
-    print(f"Anthropic API : http://{args.host}:{args.port}/v1/messages")
+    hw = engine.hardware
+    mtp_tag = f"MTP depth={engine.mtp_depth}" if engine.mtp_active else "MTP off"
+    vis_tag = "Vision on" if engine.vision_active else "Vision off"
+    kv_tag = f"KV {engine.kv_bits}-bit" if engine.kv_bits else "KV BF16"
+    print(
+        f"Loaded & warmed up in {engine.load_seconds:.1f}s | {hw.device_name} ({hw.total_memory_gb:.0f} GB) | "
+        f"{mtp_tag} | {vis_tag} | {kv_tag} | Metal active: {engine.active_gb:.2f} GB"
+    )
+    print(f"OpenAI Chat      : http://{args.host}:{args.port}/v1/chat/completions")
+    print(f"OpenAI Responses : http://{args.host}:{args.port}/v1/responses")
+    print(f"Anthropic API    : http://{args.host}:{args.port}/v1/messages")
     print(
         f"Claude Code   : ANTHROPIC_BASE_URL=http://{args.host}:{args.port} "
         f"ANTHROPIC_API_KEY={args.api_key or 'local'} claude --model {args.model_id}"
