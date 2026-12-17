@@ -39,8 +39,8 @@ _clamped_relu2_kernel = mx.fast.metal_kernel(
 def clamped_relu2_metal(x: mx.array, clamp_scale: float = 16.0) -> mx.array:
     """Fused Metal kernel for `relu(scale * tanh(x.float() / scale))^2`.
 
-    Note: `n_elems` is passed as a runtime scalar (not a template arg) so Metal
-    compiles this shader ONCE regardless of prompt length T.
+    Uses a single compiled kernel per dtype (N passed as buffer, never as template)
+    so varying prompt lengths never trigger Metal shader recompilation.
     """
     n = x.size
     if n == 0:
