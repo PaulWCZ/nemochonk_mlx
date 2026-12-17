@@ -15,6 +15,8 @@ Features:
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import queue
 import threading
@@ -27,7 +29,9 @@ from typing import Any, Dict, Generator, List, Literal, Optional
 import mlx.core as mx
 from mistral_common.protocol.instruct.messages import (
     AssistantMessage,
+    ImageChunk,
     SystemMessage,
+    TextChunk,
     ToolMessage,
     UserMessage,
 )
@@ -37,6 +41,16 @@ from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
 
 from .loader import load_model
 from .mtp import MistralLarge5MTP, load_mtp_head
+from .prefix_cache import (
+    HybridPrefixCache,
+    restore_hybrid_state,
+    snapshot_hybrid_state,
+)
+from .vision import (
+    MistralLarge5VisionTower,
+    load_vision_tower,
+    splice_vision_embeddings,
+)
 
 # Tekken v15 control token IDs (verified from reference/tekken.json)
 TOOL_CALLS_TOKEN_ID = 9    # [TOOL_CALLS]
@@ -49,7 +63,7 @@ class SamplingParams:
     temperature: float = 1.0
     top_p: float = 1.0
     min_p: float = 0.005
-    max_tokens: int = 2048
+    max_tokens: int = 16384
     reasoning_effort: Literal["low", "high", "max"] = "high"
     stop: List[str] = field(default_factory=list)
 
@@ -60,8 +74,8 @@ class SamplingParams:
             raise ValueError("top_p must be in (0.0, 1.0]")
         if not (0.0 <= self.min_p <= 1.0):
             raise ValueError("min_p must be in [0.0, 1.0]")
-        if not (1 <= self.max_tokens <= 32768):
-            raise ValueError("max_tokens must be between 1 and 32768")
+        if not (1 <= self.max_tokens <= 131072):
+            raise ValueError("max_tokens must be between 1 and 131072")
         if self.reasoning_effort not in ("low", "high", "max"):
             raise ValueError("reasoning_effort must be 'low', 'high', or 'max'")
 
@@ -83,6 +97,7 @@ class StreamEvent:
     mtp_enabled: bool = False
     mtp_accept_rate: float = 0.0
     mtp_tokens_per_step: float = 1.0
+    cached_prefix_tokens: int = 0
 
 
 def _filtered_probs(logits: mx.array, params: SamplingParams) -> mx.array:
@@ -312,14 +327,53 @@ def parse_mistral_tool_calls(raw_tool_str: str) -> List[Dict[str, Any]]:
         return []
 
 
+def _load_pil_from_block(blk: Dict[str, Any]):
+    """Decode a PIL RGB image from OpenAI `image_url`, Anthropic `image`, or `image_path`."""
+    from PIL import Image
+
+    btype = blk.get("type")
+    if btype == "image_url":
+        url = blk.get("image_url", "")
+        if isinstance(url, dict):
+            url = url.get("url", "")
+        if url.startswith("data:") and ";base64," in url:
+            raw = base64.b64decode(url.split(";base64,", 1)[1])
+            return Image.open(io.BytesIO(raw)).convert("RGB")
+        if url and Path(url).exists():
+            return Image.open(url).convert("RGB")
+    elif btype == "image":
+        src = blk.get("source", {})
+        if isinstance(src, dict) and src.get("type") == "base64" and src.get("data"):
+            raw = base64.b64decode(src["data"])
+            return Image.open(io.BytesIO(raw)).convert("RGB")
+    elif btype == "image_path" and blk.get("path"):
+        return Image.open(blk["path"]).convert("RGB")
+    return None
+
+
 def _to_mistral_messages(messages: List[Dict[str, Any]]) -> List[Any]:
-    """Convert OpenAI/Anthropic-normalized chat messages into mistral-common objects."""
+    """Convert OpenAI/Anthropic-normalized chat messages (text + images) into mistral-common objects."""
     out = []
     for msg in messages:
         role = msg.get("role", "user")
         content = msg.get("content", "")
         if isinstance(content, list):
-            # Flatten structured content blocks (OpenAI / Anthropic format) to text
+            if role == "user":
+                chunks = []
+                for blk in content:
+                    if isinstance(blk, str):
+                        chunks.append(TextChunk(text=blk))
+                    elif isinstance(blk, dict):
+                        btype = blk.get("type")
+                        if btype == "text":
+                            chunks.append(TextChunk(text=blk.get("text", "")))
+                        elif btype in ("image_url", "image", "image_path"):
+                            pil_img = _load_pil_from_block(blk)
+                            if pil_img is not None:
+                                chunks.append(ImageChunk(image=pil_img))
+                out.append(UserMessage(content=chunks if chunks else ""))
+                continue
+
             parts = []
             for blk in content:
                 if isinstance(blk, dict) and blk.get("type") == "text":
@@ -371,11 +425,17 @@ class NemoChonkEngine:
         model_dir: str | Path,
         use_mtp: bool = True,
         mtp_depth: int = 1,
+        use_prefix_cache: bool = True,
+        use_vision: bool = True,
     ):
         self.model_dir = Path(model_dir)
         self.use_mtp = use_mtp
         self.mtp_depth = max(1, int(mtp_depth))
+        self.use_prefix_cache = use_prefix_cache
+        self.use_vision = use_vision
+        self._prefix_cache = HybridPrefixCache(max_entries=2)
         self.mtp_active: bool = False
+        self.vision_active: bool = False
         self.load_seconds: float = 0.0
         self.active_gb: float = 0.0
         self.peak_gb: float = 0.0
@@ -404,7 +464,11 @@ class NemoChonkEngine:
             mtp: Optional[MistralLarge5MTP] = (
                 load_mtp_head(self.model_dir, args) if self.use_mtp else None
             )
+            vision: Optional[MistralLarge5VisionTower] = (
+                load_vision_tower(self.model_dir) if self.use_vision else None
+            )
             self.mtp_active = mtp is not None
+            self.vision_active = vision is not None
             self.load_seconds = time.time() - t0
             tokenizer = MistralTokenizer.from_file(str(self.model_dir / "tekken.json"))
 
@@ -446,11 +510,17 @@ class NemoChonkEngine:
             if job is None:
                 break
             if mtp is not None:
-                self._run_job_mtp(model, mtp, tokenizer, job)
+                self._run_job_mtp(model, mtp, vision, tokenizer, job)
             else:
-                self._run_job(model, tokenizer, job)
+                self._run_job(model, vision, tokenizer, job)
 
-    def _run_job(self, model, tokenizer: MistralTokenizer, job: Dict[str, Any]) -> None:
+    def _run_job(
+        self,
+        model,
+        vision: Optional[MistralLarge5VisionTower],
+        tokenizer: MistralTokenizer,
+        job: Dict[str, Any],
+    ) -> None:
         out_q: queue.Queue = job["out_q"]
         cancel: threading.Event = job["cancel"]
         params: SamplingParams = job["params"]
@@ -463,20 +533,56 @@ class NemoChonkEngine:
                 tools=_to_mistral_tools(job.get("tools")),
                 reasoning_effort=params.reasoning_effort,
             )
-            prompt_ids = tokenizer.encode_chat_completion(req).tokens
+            encoded = tokenizer.encode_chat_completion(req)
+            prompt_ids = encoded.tokens
+            has_images = bool(encoded.images)
             eos_id = tokenizer.instruct_tokenizer.tokenizer.eos_id
 
-            cache = model.make_cache()
-            idx_cache = model.make_indexer_caches()
+            hit = (
+                self._prefix_cache.match(prompt_ids)
+                if (self.use_prefix_cache and not has_images)
+                else None
+            )
+            cached_prefix = len(hit.tokens) if hit is not None else 0
+            if hit is not None:
+                cache, idx_cache, _, _, _ = restore_hybrid_state(
+                    hit, model.model.layer_specs
+                )
+                prefill_ids = prompt_ids[cached_prefix:]
+            else:
+                cache = model.make_cache()
+                idx_cache = model.make_indexer_caches()
+                prefill_ids = prompt_ids
 
             # Prefill (async_eval so first decode overlaps with CPU)
             t0 = time.perf_counter()
-            logits = model(
-                mx.array([prompt_ids], dtype=mx.int32),
-                cache=cache,
-                indexer_caches=idx_cache,
-            )
+            if has_images and vision is not None:
+                vis_embeds = vision.encode_images(encoded.images)
+                text_embeds = model.model.embed_tokens(
+                    mx.array([prefill_ids], dtype=mx.int32)
+                )
+                fused_embeds = splice_vision_embeddings(
+                    prefill_ids, text_embeds, vis_embeds, vision.args.image_token_id
+                )
+                logits = model(
+                    None,
+                    cache=cache,
+                    indexer_caches=idx_cache,
+                    inputs_embeds=fused_embeds,
+                )
+            else:
+                logits = model(
+                    mx.array([prefill_ids], dtype=mx.int32),
+                    cache=cache,
+                    indexer_caches=idx_cache,
+                )
             y = sample_next_token(logits[0, -1], params)
+            if self.use_prefix_cache and not has_images and len(prompt_ids) >= 16:
+                self._prefix_cache.put(
+                    snapshot_hybrid_state(
+                        prompt_ids, model.model.layer_specs, cache, idx_cache
+                    )
+                )
             mx.async_eval(y)
 
             # Pipelined decode loop: ALWAYS launch GPU step t+1 BEFORE syncing y.item()
@@ -516,6 +622,7 @@ class NemoChonkEngine:
                             prefill_tps=round(len(prompt_ids) / prefill_s, 1),
                             active_gb=self.active_gb,
                             peak_gb=self.peak_gb,
+                            cached_prefix_tokens=cached_prefix,
                         )
                     )
                     t_dec = now
@@ -621,6 +728,7 @@ class NemoChonkEngine:
         self,
         model,
         mtp: MistralLarge5MTP,
+        vision: Optional[MistralLarge5VisionTower],
         tokenizer: MistralTokenizer,
         job: Dict[str, Any],
     ) -> None:
@@ -638,20 +746,54 @@ class NemoChonkEngine:
                 tools=_to_mistral_tools(job.get("tools")),
                 reasoning_effort=params.reasoning_effort,
             )
-            prompt_ids = tokenizer.encode_chat_completion(req).tokens
+            encoded = tokenizer.encode_chat_completion(req)
+            prompt_ids = encoded.tokens
+            has_images = bool(encoded.images)
             eos_id = tokenizer.instruct_tokenizer.tokenizer.eos_id
 
-            cache = model.make_cache()
-            idx_cache = model.make_indexer_caches()
-            mtp_cache, mtp_ic = mtp.make_cache()
-
-            # 1. Target prefill + first token
-            t0 = time.perf_counter()
-            logits, hidden = model.forward_with_hidden(
-                mx.array([prompt_ids], dtype=mx.int32),
-                cache=cache,
-                indexer_caches=idx_cache,
+            hit = (
+                self._prefix_cache.match(prompt_ids)
+                if (self.use_prefix_cache and not has_images)
+                else None
             )
+            cached_prefix = len(hit.tokens) if hit is not None else 0
+            prev_hidden: Optional[mx.array] = None
+            if hit is not None and hit.last_hidden is not None and hit.mtp_cache is not None:
+                cache, idx_cache, prev_hidden, mtp_cache, mtp_ic = restore_hybrid_state(
+                    hit, model.model.layer_specs
+                )
+                assert mtp_cache is not None and mtp_ic is not None
+                prefill_ids = prompt_ids[cached_prefix:]
+            else:
+                cached_prefix = 0
+                cache = model.make_cache()
+                idx_cache = model.make_indexer_caches()
+                mtp_cache, mtp_ic = mtp.make_cache()
+                prefill_ids = prompt_ids
+
+            # 1. Target prefill (with optional Pixtral Vision splicing) + first token
+            t0 = time.perf_counter()
+            fused_embeds: Optional[mx.array] = None
+            if has_images and vision is not None:
+                vis_embeds = vision.encode_images(encoded.images)
+                text_embeds = model.model.embed_tokens(
+                    mx.array([prefill_ids], dtype=mx.int32)
+                )
+                fused_embeds = splice_vision_embeddings(
+                    prefill_ids, text_embeds, vis_embeds, vision.args.image_token_id
+                )
+                logits, hidden = model.forward_with_hidden(
+                    None,
+                    cache=cache,
+                    indexer_caches=idx_cache,
+                    inputs_embeds=fused_embeds,
+                )
+            else:
+                logits, hidden = model.forward_with_hidden(
+                    mx.array([prefill_ids], dtype=mx.int32),
+                    cache=cache,
+                    indexer_caches=idx_cache,
+                )
             y0 = sample_next_token(logits[0, -1], params)
             mx.eval(y0, hidden)
             tok_0 = int(y0.item())
@@ -668,6 +810,7 @@ class NemoChonkEngine:
                     active_gb=self.active_gb,
                     peak_gb=self.peak_gb,
                     mtp_enabled=True,
+                    cached_prefix_tokens=cached_prefix,
                 )
             )
 
@@ -742,15 +885,43 @@ class NemoChonkEngine:
             # Emit first token
             keep_going = emit_token(tok_0, t_dec)
 
-            # 2. Prefill MTP cache with shifted prompt `[p_1..p_{L-1}, tok_0]` + `hidden`
+            # 2. Prefill MTP cache with shifted prompt suffix + `hidden`
             if keep_going and not cancel.is_set():
-                mtp_prefill_ids = mx.array([prompt_ids[1:] + [tok_0]], dtype=mx.int32)
+                if fused_embeds is not None:
+                    tok0_emb = model.model.embed_tokens(mx.array([[tok_0]], dtype=mx.int32))
+                    mtp_embeds_in = mx.concatenate([fused_embeds[:, 1:, :], tok0_emb], axis=1)
+                    mtp_hidden_in = hidden
+                elif prev_hidden is not None:
+                    mtp_embeds_in = model.model.embed_tokens(
+                        mx.array([prefill_ids + [tok_0]], dtype=mx.int32)
+                    )
+                    mtp_hidden_in = mx.concatenate([prev_hidden, hidden], axis=1)
+                else:
+                    mtp_embeds_in = model.model.embed_tokens(
+                        mx.array([prompt_ids[1:] + [tok_0]], dtype=mx.int32)
+                    )
+                    mtp_hidden_in = hidden
+
                 cur_mtp_h = mtp(
-                    model.model.embed_tokens(mtp_prefill_ids),
-                    hidden,
+                    mtp_embeds_in,
+                    mtp_hidden_in,
                     cache=mtp_cache,
                     indexer_cache=mtp_ic,
                 )[:, -1:, :]
+
+                # Save exact prefix checkpoint (target at len(prompt_ids), MTP at len(prompt_ids)-1)
+                if self.use_prefix_cache and not has_images and len(prompt_ids) >= 16:
+                    self._prefix_cache.put(
+                        snapshot_hybrid_state(
+                            prompt_ids,
+                            model.model.layer_specs,
+                            cache,
+                            idx_cache,
+                            last_hidden=hidden[:, -1:, :],
+                            mtp_cache=mtp_cache,
+                            mtp_ic=mtp_ic,
+                        )
+                    )
                 last_tok = tok_0
 
                 # 3. Speculative loop

@@ -10,6 +10,8 @@ dependencies = [
     "numpy>=1.26.0",
     "huggingface-hub>=0.25.0",
     "mistral-common>=1.13.0",
+    "pillow>=10.0.0",
+    "opencv-python-headless>=4.9.0",
 ]
 
 [project.scripts]

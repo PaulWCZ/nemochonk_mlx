@@ -334,3 +334,156 @@ def moe_route_compiled(
 def causal_conv1d_step_silu(conv_input: mx.array, conv_weight_2d: mx.array) -> mx.array:
     """Reference compiled T=1 Conv1d+SiLU (benchmarked at 0.92x vs nn.Conv1d; kept for parity tests)."""
     return nn.silu(mx.sum(conv_input * conv_weight_2d[None, :, :], axis=1, keepdims=True))
+
+
+# ---------------------------------------------------------------------------
+# 5. Fused Gated DeltaProduct (GDP) H-Householder Metal Kernel
+#    Performs decay + all H sequential Householder updates + output projection
+#    in GPU registers with 1 kernel launch per layer (zero T*H expansion).
+# ---------------------------------------------------------------------------
+_GDP_HOUSEHOLDER_BODY = """
+    constexpr uint PER_T = DK / 32;
+    constexpr uint REPEAT = HV / HK;
+
+    uint dv = threadgroup_position_in_grid.x;
+    uint hv = threadgroup_position_in_grid.y;
+    uint b  = threadgroup_position_in_grid.z;
+    uint tid = thread_position_in_threadgroup.x;
+    uint hk = hv / REPEAT;
+    uint T_len = n_steps[0];
+
+    uint s_base = ((b * HV + hv) * DV + dv) * DK;
+    float s[PER_T];
+    for (uint i = 0; i < PER_T; ++i) {
+        s[i] = state_in[s_base + tid + i * 32];
+    }
+
+    for (uint t = 0; t < T_len; ++t) {
+        float g_val = g[(b * T_len + t) * HV + hv];
+        for (uint i = 0; i < PER_T; ++i) {
+            s[i] *= g_val;
+        }
+
+        for (uint h = 0; h < H_STEPS; ++h) {
+            uint k_base = (((b * T_len + t) * HK + hk) * H_STEPS + h) * DK;
+            uint v_idx  = (((b * T_len + t) * HV + hv) * H_STEPS + h) * DV + dv;
+            uint b_idx  = ((b * T_len + t) * HV + hv) * H_STEPS + h;
+
+            float beta_val = beta[b_idx];
+            float v_val = float(v[v_idx]);
+            float kv[PER_T];
+            float kv_part = 0.0f;
+            for (uint i = 0; i < PER_T; ++i) {
+                kv[i] = float(k[k_base + tid + i * 32]);
+                kv_part += s[i] * kv[i];
+            }
+            float kv_mem = metal::simd_sum(kv_part);
+            float delta = (v_val - kv_mem) * beta_val;
+            for (uint i = 0; i < PER_T; ++i) {
+                s[i] += kv[i] * delta;
+            }
+        }
+
+        uint q_base = ((b * T_len + t) * HK + hk) * DK;
+        float y_part = 0.0f;
+        for (uint i = 0; i < PER_T; ++i) {
+            y_part += s[i] * float(q[q_base + tid + i * 32]);
+        }
+        float y_val = metal::simd_sum(y_part);
+        if (tid == 0) {
+            y_out[((b * T_len + t) * HV + hv) * DV + dv] = T(y_val);
+        }
+        __SNAP_STORE__
+    }
+
+    for (uint i = 0; i < PER_T; ++i) {
+        state_out[s_base + tid + i * 32] = s[i];
+    }
+"""
+
+_gdp_householder_kernel = mx.fast.metal_kernel(
+    name="nemochonk_gdp_householder",
+    input_names=["q", "k", "v", "g", "beta", "state_in", "n_steps"],
+    output_names=["y_out", "state_out"],
+    source=_GDP_HOUSEHOLDER_BODY.replace("__SNAP_STORE__", ""),
+)
+
+_gdp_householder_snap_kernel = mx.fast.metal_kernel(
+    name="nemochonk_gdp_householder_snap",
+    input_names=["q", "k", "v", "g", "beta", "state_in", "n_steps"],
+    output_names=["y_out", "state_out", "state_snaps"],
+    source=_GDP_HOUSEHOLDER_BODY.replace(
+        "__SNAP_STORE__",
+        """
+        uint snap_base = (((b * T_len + t) * HV + hv) * DV + dv) * DK;
+        for (uint i = 0; i < PER_T; ++i) {
+            state_snaps[snap_base + tid + i * 32] = s[i];
+        }
+        """,
+    ),
+)
+
+
+def gdp_householder_metal(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    g: mx.array,
+    beta: mx.array,
+    state: mx.array,
+    return_snapshots: bool = False,
+):
+    """Fused Metal kernel for Gated DeltaProduct (GDP) with H sequential Householder updates.
+
+    Args:
+        q: `[B, T, Hk, Dk]`
+        k: `[B, T, Hk, H, Dk]`
+        v: `[B, T, Hv, H, Dv]`
+        g: `[B, T, Hv]` (float32)
+        beta: `[B, T, Hv, H]` (float32)
+        state: `[B, Hv, Dv, Dk]` (float32)
+        return_snapshots: if True, also returns `state_snaps` of shape `[B, T, Hv, Dv, Dk]`
+    """
+    B, T, Hk, H, Dk = k.shape
+    Hv, Dv = v.shape[2], v.shape[4]
+    n_steps = _cached_n(T)
+    inputs = [
+        q,
+        k,
+        v,
+        g.astype(mx.float32),
+        beta.astype(mx.float32),
+        state.astype(mx.float32),
+        n_steps,
+    ]
+    template = [
+        ("T", q.dtype),
+        ("DK", Dk),
+        ("DV", Dv),
+        ("HK", Hk),
+        ("HV", Hv),
+        ("H_STEPS", H),
+    ]
+    grid = (32 * Dv, Hv, B)
+    threadgroup = (32, 1, 1)
+
+    if return_snapshots:
+        y_out, state_out, state_snaps = _gdp_householder_snap_kernel(
+            inputs=inputs,
+            template=template,
+            grid=grid,
+            threadgroup=threadgroup,
+            output_shapes=[(B, T, Hv, Dv), (B, Hv, Dv, Dk), (B, T, Hv, Dv, Dk)],
+            output_dtypes=[q.dtype, mx.float32, mx.float32],
+        )
+        return y_out, state_out, state_snaps
+
+    y_out, state_out = _gdp_householder_kernel(
+        inputs=inputs,
+        template=template,
+        grid=grid,
+        threadgroup=threadgroup,
+        output_shapes=[(B, T, Hv, Dv), (B, Hv, Dv, Dk)],
+        output_dtypes=[q.dtype, mx.float32],
+    )
+    return y_out, state_out

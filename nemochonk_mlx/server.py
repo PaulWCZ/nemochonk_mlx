@@ -52,14 +52,18 @@ def _normalize_anthropic_messages(
         role = msg.get("role", "user")
         content = msg.get("content", "")
         if isinstance(content, list):
-            # Separate tool_result blocks into tool messages
-            text_parts = []
+            # Preserve text & image blocks; separate tool_result blocks into tool messages
+            user_blocks: List[Dict[str, Any]] = []
+            text_parts: List[str] = []
             for blk in content:
                 if not isinstance(blk, dict):
                     continue
                 btype = blk.get("type")
                 if btype == "text":
                     text_parts.append(blk.get("text", ""))
+                    user_blocks.append(blk)
+                elif btype == "image":
+                    user_blocks.append(blk)
                 elif btype == "tool_result":
                     res_c = blk.get("content", "")
                     if isinstance(res_c, list):
@@ -72,7 +76,9 @@ def _normalize_anthropic_messages(
                         "name": "tool",
                         "content": str(res_c),
                     })
-            if text_parts:
+            if any(b.get("type") == "image" for b in user_blocks):
+                messages.append({"role": role, "content": user_blocks})
+            elif text_parts:
                 messages.append({"role": role, "content": "\n".join(text_parts)})
         else:
             messages.append({"role": role, "content": str(content)})

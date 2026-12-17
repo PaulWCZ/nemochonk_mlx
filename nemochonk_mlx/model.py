@@ -30,6 +30,7 @@ from .config import LayerSpec, ModelArgs
 from .kernels import (
     clamped_relu2_metal,
     gated_group_rms_norm_metal,
+    gdp_householder_metal,
     moe_route_compiled,
     wide_residual_read_compiled,
     wide_residual_read_rmsnorm_metal,
@@ -277,34 +278,6 @@ class MistralGDPAttention(nn.Module):
             B, T, self.num_v_heads, self.num_householder
         )
 
-        H = self.num_householder
-        if H == 1:
-            q_exp = q_norm
-            k_exp = k_norm.squeeze(-2)
-            v_exp = v.squeeze(-2)
-            g_exp = g_tok
-            beta_exp = beta_tok.squeeze(-1)
-        else:
-            zeros_q = mx.zeros(
-                (B, T, H - 1, self.num_k_heads, self.head_k_dim), dtype=q_norm.dtype
-            )
-            q_exp = mx.concatenate(
-                [zeros_q, q_norm[:, :, None, :, :]], axis=2
-            ).reshape(B, T * H, self.num_k_heads, self.head_k_dim)
-            k_exp = k_norm.transpose(0, 1, 3, 2, 4).reshape(
-                B, T * H, self.num_k_heads, self.head_k_dim
-            )
-            v_exp = v.transpose(0, 1, 3, 2, 4).reshape(
-                B, T * H, self.num_v_heads, self.head_v_dim
-            )
-            ones_g = mx.ones((B, T, H - 1, self.num_v_heads), dtype=g_tok.dtype)
-            g_exp = mx.concatenate([g_tok[:, :, None, :], ones_g], axis=2).reshape(
-                B, T * H, self.num_v_heads
-            )
-            beta_exp = beta_tok.transpose(0, 1, 3, 2).reshape(
-                B, T * H, self.num_v_heads
-            )
-
         state = cache[1] if (cache is not None and cache[1] is not None) else None
         if state is None:
             state = mx.zeros(
@@ -318,39 +291,80 @@ class MistralGDPAttention(nn.Module):
             and self.head_k_dim >= 32
             and self.head_k_dim % 32 == 0
         )
-        delta_fn = gated_delta_kernel if use_metal_kernel else gated_delta_ops
 
-        if verify_snapshots is not None and T > 1:
-            # Record exact (conv_state, ssm_state) after each verified token t=0..T-1 for O(1) rollback
-            outs = []
-            cur_state = state
-            k_len = self.conv_kernel_size - 1
-            for t in range(T):
-                s0, s1 = t * H, (t + 1) * H
-                o_t, cur_state = delta_fn(
-                    q_exp[:, s0:s1],
-                    k_exp[:, s0:s1],
-                    v_exp[:, s0:s1],
-                    g_exp[:, s0:s1],
-                    beta_exp[:, s0:s1],
-                    cur_state,
-                    None,
+        if use_metal_kernel:
+            if verify_snapshots is not None and T > 1:
+                out, new_state, state_snaps = gdp_householder_metal(
+                    q_norm, k_norm, v, g_tok, beta_tok, state, return_snapshots=True
                 )
-                outs.append(o_t[:, -1:, :, :] if H > 1 else o_t)
-                conv_snap_t = conv_input[:, t + 1 : t + 1 + k_len, :]
-                verify_snapshots.append((conv_snap_t, cur_state))
-            out = mx.concatenate(outs, axis=1)
-            new_state = cur_state
-        else:
-            out_exp, new_state = delta_fn(
-                q_exp, k_exp, v_exp, g_exp, beta_exp, state, None
-            )
-            if H > 1:
-                out = out_exp.reshape(B, T, H, self.num_v_heads, self.head_v_dim)[
-                    :, :, -1, :, :
-                ]
+                k_len = self.conv_kernel_size - 1
+                for t in range(T):
+                    verify_snapshots.append(
+                        (conv_input[:, t + 1 : t + 1 + k_len, :], state_snaps[:, t])
+                    )
             else:
-                out = out_exp
+                out, new_state = gdp_householder_metal(
+                    q_norm, k_norm, v, g_tok, beta_tok, state
+                )
+        else:
+            H = self.num_householder
+            if H == 1:
+                q_exp = q_norm
+                k_exp = k_norm.squeeze(-2)
+                v_exp = v.squeeze(-2)
+                g_exp = g_tok
+                beta_exp = beta_tok.squeeze(-1)
+            else:
+                zeros_q = mx.zeros(
+                    (B, T, H - 1, self.num_k_heads, self.head_k_dim), dtype=q_norm.dtype
+                )
+                q_exp = mx.concatenate(
+                    [zeros_q, q_norm[:, :, None, :, :]], axis=2
+                ).reshape(B, T * H, self.num_k_heads, self.head_k_dim)
+                k_exp = k_norm.transpose(0, 1, 3, 2, 4).reshape(
+                    B, T * H, self.num_k_heads, self.head_k_dim
+                )
+                v_exp = v.transpose(0, 1, 3, 2, 4).reshape(
+                    B, T * H, self.num_v_heads, self.head_v_dim
+                )
+                ones_g = mx.ones((B, T, H - 1, self.num_v_heads), dtype=g_tok.dtype)
+                g_exp = mx.concatenate([g_tok[:, :, None, :], ones_g], axis=2).reshape(
+                    B, T * H, self.num_v_heads
+                )
+                beta_exp = beta_tok.transpose(0, 1, 3, 2).reshape(
+                    B, T * H, self.num_v_heads
+                )
+
+            if verify_snapshots is not None and T > 1:
+                outs = []
+                cur_state = state
+                k_len = self.conv_kernel_size - 1
+                for t in range(T):
+                    s0, s1 = t * H, (t + 1) * H
+                    o_t, cur_state = gated_delta_ops(
+                        q_exp[:, s0:s1],
+                        k_exp[:, s0:s1],
+                        v_exp[:, s0:s1],
+                        g_exp[:, s0:s1],
+                        beta_exp[:, s0:s1],
+                        cur_state,
+                        None,
+                    )
+                    outs.append(o_t[:, -1:, :, :] if H > 1 else o_t)
+                    conv_snap_t = conv_input[:, t + 1 : t + 1 + k_len, :]
+                    verify_snapshots.append((conv_snap_t, cur_state))
+                out = mx.concatenate(outs, axis=1)
+                new_state = cur_state
+            else:
+                out_exp, new_state = gated_delta_ops(
+                    q_exp, k_exp, v_exp, g_exp, beta_exp, state, None
+                )
+                if H > 1:
+                    out = out_exp.reshape(B, T, H, self.num_v_heads, self.head_v_dim)[
+                        :, :, -1, :, :
+                    ]
+                else:
+                    out = out_exp
 
         if cache is not None:
             cache[1] = new_state
@@ -587,12 +601,13 @@ class MistralLarge5Model(nn.Module):
 
     def __call__(
         self,
-        inputs: mx.array,
+        inputs: Optional[mx.array],
         cache: Optional[List[Any]] = None,
         indexer_caches: Optional[List[Optional[Dict[str, mx.array]]]] = None,
         verify_snapshots: Optional[List[Optional[List[Tuple[mx.array, mx.array]]]]] = None,
+        inputs_embeds: Optional[mx.array] = None,
     ) -> mx.array:
-        h = self.embed_tokens(inputs)
+        h = inputs_embeds if inputs_embeds is not None else self.embed_tokens(inputs)
         streams = mx.broadcast_to(
             h[:, :, None, :],
             (h.shape[0], h.shape[1], self.num_residual_streams, h.shape[2]),
@@ -635,27 +650,33 @@ class Model(nn.Module):
 
     def forward_with_hidden(
         self,
-        inputs: mx.array,
+        inputs: Optional[mx.array],
         cache: Optional[List[Any]] = None,
         indexer_caches: Optional[List[Optional[Dict[str, mx.array]]]] = None,
         verify_snapshots: Optional[List[Optional[List[Tuple[mx.array, mx.array]]]]] = None,
+        inputs_embeds: Optional[mx.array] = None,
     ) -> Tuple[mx.array, mx.array]:
         hidden = self.model(
             inputs,
             cache=cache,
             indexer_caches=indexer_caches,
             verify_snapshots=verify_snapshots,
+            inputs_embeds=inputs_embeds,
         )
         return self.project_logits(hidden), hidden
 
     def __call__(
         self,
-        inputs: mx.array,
+        inputs: Optional[mx.array],
         cache: Optional[List[Any]] = None,
         indexer_caches: Optional[List[Optional[Dict[str, mx.array]]]] = None,
+        inputs_embeds: Optional[mx.array] = None,
     ) -> mx.array:
         logits, _ = self.forward_with_hidden(
-            inputs, cache=cache, indexer_caches=indexer_caches
+            inputs,
+            cache=cache,
+            indexer_caches=indexer_caches,
+            inputs_embeds=inputs_embeds,
         )
         return logits
 

@@ -147,3 +147,20 @@ Implemented Mistral 5's sequential **Multi-Token Prediction (MTP)** head (`nemoc
 | MTP `depth=3` Q3-Mixed (`temp=0.0`) | 48.5 tok/s | 2.31 tok/step (`d1=64.4% d2=40.2% d3=25.3%`) |
 
 **Key takeaway:** On 512-expert MoE models at 273 GB/s (M4 Pro), `depth=1` is the bandwidth-optimal sweet spot (+8–10% wall-clock speedup, 44.0 GB peak RAM). Higher depths (`--mtp-depth 2` / `3`) are exposed for higher-bandwidth M3/M4 Max & Ultra machines. All **19/19** pytest tests pass.
+
+---
+
+## Phase 12 — Fused Metal GDP H=3 Kernel, Hybrid Prefix Caching & Pixtral Vision (v4)
+
+Implemented three zero-quality-loss upgrades:
+1. **Fused Metal GDP `H=3` Householder Kernel** (`nemochonk_mlx/kernels.py:gdp_householder_metal`):
+   - Eliminates `zeros_q`/`ones_g`/`T*H` tensor expansion and executes decay + all 3 Householder updates + output projection in GPU registers (`simd_sum`, coalesced 32-thread loads) in 1 Metal kernel launch per layer (including a snapshot-writing variant for MTP verification).
+   - Micro-benchmarked at 95B shapes (`Hk=12, Hv=24, Dk=128, Dv=64, H=3`): **1.67× faster at T=1** (`0.305 ms → 0.183 ms`, `dy=0.00`), **1.32× at T=4** (`0.173 ms → 0.131 ms`), **1.20× at T=64** (`0.252 ms → 0.211 ms`).
+   - End-to-end decode jumped from **54.3 tok/s → 56.2 tok/s** (coding, 400 tok) and **57.7 tok/s** (multimodal).
+2. **Hybrid GDP + DSA + MTP Prefix Caching** (`nemochonk_mlx/prefix_cache.py`):
+   - Bounded LRU (`max_entries=2`) snapshotting target GDP recurrent states, DSA KV+indexer caches, and MTP KV cache at `len(prompt_ids)-1`.
+   - Verified `< 1e-4` parity on target logits & MTP hidden states; measured **5.9× prefill speedup** on multi-turn chat (`367 → 398` tokens: `1.048 s → 0.178 s`, **2,303.5 tok/s** effective).
+3. **30-Layer Pixtral Vision Tower** (`nemochonk_mlx/vision.py`, `scripts/convert_vision.py`):
+   - Converted all 276 vision tensors (`patch_conv`, 30 ViT blocks with 2D RoPE, channel-major 2×2 `PatchMerger`, GeLU-approx VL adapter) to **0.94 GB (4-bit affine)**.
+   - Wired into `NemoChonkEngine`, OpenAI `image_url`, Anthropic/Claude Code `image` blocks, and CLI `--image`. Verified accurate OCR on a real dashboard screenshot (`1097 tok @ 172.0 tok/s`, decode `57.7 tok/s`, peak RAM `47.86 GB`).
+4. Raised default `max_tokens` to **16,384** (ceiling `131,072`) for long-horizon tasks. All **23/23** pytest tests pass.

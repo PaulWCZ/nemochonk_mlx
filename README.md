@@ -1,15 +1,18 @@
 # nemochonk-mlx
 
-Day-0 Apple Silicon (**MLX**) port of **Mistral 5 Nano Preview** ([`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)) — **95.2B total parameters / 6.7B active parameters** — running locally at **~50–54 tokens/sec** decode (with optional **MTP speculative decoding**) and **146–186 tokens/sec** warm prefill on a **64 GB MacBook Pro (M4 Pro)**.
+Day-0 Apple Silicon (**MLX**) port of **Mistral 5 Nano Preview** ([`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)) — **95.2B total parameters / 6.7B active parameters** — running locally with **text + Pixtral Vision**, **native MTP speculative decoding**, **hybrid GDP+DSA prefix caching**, and **fused Metal kernels** at **56–58 tokens/sec** decode on a **64 GB MacBook Pro (M4 Pro)**.
 
-Includes a **production-ready local API server** compatible with both **OpenAI** (Cursor, Cline, Roo Code, OpenAI SDK) and **Anthropic Messages** (**Claude Code**).
+Includes a **production-ready local API server** compatible with both **OpenAI** (Cursor, Cline, Roo Code, OpenAI SDK) and **Anthropic Messages** (**Claude Code**, including screenshots/images).
 
 ## Highlights
-- **53.6–54.3 tok/s** decode with **MTP speculative decoding** (**49.5–52.0 tok/s** without MTP) & **146–186 tok/s** warm prefill on **Apple M4 Pro 64 GB**, **42.6–44.0 GB peak Metal RAM**, **8.1 s** load time.
+- **56.2–57.7 tok/s** decode with **fused Metal GDP `H=3` + MTP speculative decoding** (**49.5–52.0 tok/s** without MTP), **2,300+ tok/s** warm multi-turn prefix-cached prefill (**5.9× faster**), **44.8 GB active / 45.0–47.9 GB peak Metal RAM** on **Apple M4 Pro 64 GB**.
+- **Full multimodal Pixtral Vision** (`nemochonk_mlx/vision.py`): 30-layer ViT + 2D RoPE + 2×2 `PatchMerger` + VL adapter in **0.94 GB (4-bit)**, wired into CLI (`--image`), OpenAI `image_url`, and Anthropic/Claude Code `image` blocks.
 - **Clean SoC / DRY architecture**:
   - `nemochonk_mlx/model.py` — pure MLX implementation of all 40 hybrid blocks (32 GDP `H=3` + 8 NoPE DSA + 28 Shortcut Latent MoE + 3-stream Wide Residuals).
+  - `nemochonk_mlx/kernels.py` — fused custom Metal kernels (`gdp_householder` `H=3` **1.67×** at T=1 / **1.32×** at T=4, `clamped_relu2` **1.62×**, `wide_residual_read_rmsnorm` **1.14×**, `gated_group_rms_norm` **1.06×**) with cached scalar buffers & zero shape-dependent shader recompilation.
   - `nemochonk_mlx/mtp.py` — native sequential **Multi-Token Prediction (MTP)** drafter (depth 1–3) with exact hybrid GDP+DSA cache rollback and exact greedy + Leviathan rejection sampling.
-  - `nemochonk_mlx/kernels.py` — fused custom Metal kernels (`clamped_relu2` **1.62×**, `wide_residual_read_rmsnorm` **1.14×**, `gated_group_rms_norm` **1.06×**) with cached scalar buffers & zero shape-dependent shader recompilation.
+  - `nemochonk_mlx/prefix_cache.py` — bounded LRU **Hybrid Prefix Cache** (`GDP + DSA + MTP`) with `< 1e-4` exact parity across multi-turn conversations.
+  - `nemochonk_mlx/vision.py` — 30-layer Pixtral Vision Tower + embedding splicing.
   - `nemochonk_mlx/engine.py` — single-thread Metal worker engine (`NemoChonkEngine`) with `mx.async_eval` GPU/CPU pipelining, Tekken v15 `[THINK]` / `[TOOL_CALLS]` parsing, and instant cancellation.
   - `nemochonk_mlx/server.py` — secure local server exposing `/v1/chat/completions` (OpenAI) and `/v1/messages` (Anthropic / Claude Code).
 - **Low-memory streaming converter** (`< 3 GB` peak RAM, `2m 47s` for 95.2B params):
@@ -38,9 +41,10 @@ uv pip install --python .venv/bin/python -e .
 ```bash
 .venv/bin/python -c "from huggingface_hub import snapshot_download; snapshot_download('mistralai/NemoChonk-Nano-95B-A7B-Preview', local_dir='models/hf_raw')"
 
-# 64 GB Macs (Q3-Mixed, ~43.3 GB + optional 1.46 GB MTP head):
+# 64 GB Macs (Q3-Mixed, 43.3 GB + 1.46 GB MTP + 0.94 GB Pixtral Vision = 45.7 GB):
 .venv/bin/python scripts/convert_nemochonk.py --src models/hf_raw --dst models/nemochonk_q3_mixed --mode q3-mixed
 .venv/bin/python scripts/convert_mtp.py --src models/hf_raw --dst models/nemochonk_q3_mixed --mode q3-mixed
+.venv/bin/python scripts/convert_vision.py --src models/hf_raw --dst models/nemochonk_q3_mixed --bits 4
 
 # 96/128 GB Macs (native MXFP4 experts + MXFP8 trunk, ~55 GB):
 .venv/bin/python scripts/convert_nemochonk.py --src models/hf_raw --dst models/nemochonk_mxfp4_mxfp8 --mode mxfp4-mxfp8
@@ -77,21 +81,20 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=local claude --model 
 
 ## Benchmarks (Apple M4 Pro · 64 GB Unified Memory · 273 GB/s)
 
-| Mode (`q3-mixed`, 400-token coding prompt) | Decode | Tok/Step | Draft Accept | Peak Metal RAM |
-| --- | ---: | ---: | ---: | ---: |
-| Standard decode (`--no-mtp`) | 49.5 tok/s | 1.00 | — | 42.57 GB |
-| **MTP `depth=1` (default, `temp=0.0`)** | **54.3 tok/s** | **1.68** | **66.7%** | **44.05 GB** |
-| **MTP `depth=1` (default, `temp=0.7`)** | **53.6 tok/s** | **1.72** | **72.4%** | **44.03 GB** |
-| MTP `depth=2` (`--mtp-depth 2`) | 52.0 tok/s | 2.06 | 66.0% / 39.2% | 44.05 GB |
-| MTP `depth=3` (`--mtp-depth 3`) | 48.5 tok/s | 2.31 | 64.4% / 40.2% / 25.3% | 44.05 GB |
-
-> **Why `depth=1` is the default on M4 Pro:** With 512 routed experts (top-10), verifying `T=2/3/4` tokens loads more distinct experts per MoE layer (`T=1`: 23.1 ms, `T=2`: 28.2 ms, `T=3`: 33.7 ms, `T=4`: 39.6 ms on 273 GB/s). `depth=1` gives the best wall-clock speedup (+8–10%) on M4 Pro; on higher-bandwidth **M3/M4 Max (400–546 GB/s)** and **M3/M4 Ultra (800 GB/s)**, pass `--mtp-depth 2` or `--mtp-depth 3`.
+| Mode (`q3-mixed`) | Speed | Details | Peak Metal RAM |
+| --- | ---: | --- | ---: |
+| Standard decode (`--no-mtp`, v2 baseline) | 49.5 tok/s | 1.00 tok/step | 42.57 GB |
+| **Fused GDP `H=3` + MTP `depth=1` (coding, 400 tok)** | **56.2 tok/s** | 1.70 tok/step (69.8% accept) | **45.01 GB** |
+| **Multimodal Pixtral Vision + MTP `depth=1` (1097 tok)** | **57.7 tok/s** | 1.88 tok/step (87.5% accept), 172 tok/s ViT+prefill | **47.86 GB** |
+| **Multi-turn Hybrid Prefix Cache (367→398 tok)** | **2,303.5 tok/s** | **5.9× faster prefill** (1.048 s → 0.178 s) | **45.01 GB** |
 
 ### Measured Metal Micro-Benchmarks (95B shapes)
 
 | Operation | Baseline | Optimized | Speedup | Status |
 | --- | ---: | ---: | ---: | --- |
+| `gdp_householder` `H=3` T=1 `[1, 1, 24, 64×128]` | 0.305 ms | **0.183 ms** | **1.67×** | Kept (`dy=0.00`) |
 | `clamped_relu2` `[1, 10, 4096]` bf16 | 0.251 ms | **0.155 ms** | **1.62×** | Kept |
+| `gdp_householder` `H=3` T=4 (MTP verify) | 0.173 ms | **0.131 ms** | **1.32×** | Kept (`dy=0.00`) |
 | `wide_residual_read_rmsnorm` `[1, 1, 3, 3072]` | 0.154 ms | **0.136 ms** | **1.14×** | Kept |
 | `GDP wqkv_gate` Q4 `[3072 → 18432]` | 0.462 ms (4 GEMMs) | **0.430 ms** (1 GEMM) | **1.07×** | Kept |
 | `gated_group_rms_norm` `[1, 1, 1536]` | 0.186 ms | **0.176 ms** | **1.06×** | Kept |
@@ -101,7 +104,7 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=local claude --model 
 ```bash
 .venv/bin/pytest -v
 ```
-All **19/19 tests pass** on Metal GPU (model parity, custom Metal kernels, MTP exact greedy parity + hybrid GDP/DSA cache rollback + stochastic rejection sampling, 60,861 HF key mapping, all 4 converter presets including `mxfp4-mxfp8`, OpenAI & Anthropic/Claude Code SSE endpoints, auth & input validation).
+All **23/23 tests pass** on Metal GPU (model parity, all custom Metal kernels including fused GDP `H=3`, MTP exact greedy parity + hybrid rollback + Leviathan rejection sampling, hybrid GDP+DSA+MTP prefix caching, Pixtral Vision + embedding splicing, 60,861 HF key mapping, all 4 converter presets, OpenAI & Anthropic/Claude Code SSE endpoints).
 
 ## Documentation
 - [JOURNAL.md](JOURNAL.md) — Chronological engineering log.

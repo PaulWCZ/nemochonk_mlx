@@ -15,10 +15,11 @@ def main() -> None:
         default="How many prime numbers are there below 100? Answer concisely.",
     )
     parser.add_argument("--reasoning-effort", choices=["low", "high", "max"], default="high")
-    parser.add_argument("--max-tokens", type=int, default=2048)
+    parser.add_argument("--max-tokens", type=int, default=16384)
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--top-p", type=float, default=1.0)
     parser.add_argument("--min-p", type=float, default=0.005)
+    parser.add_argument("--image", type=Path, default=None, help="Optional image path for multimodal vision input")
     parser.add_argument("--hide-thinking", action="store_true", help="Hide [THINK] reasoning output")
     parser.add_argument("--no-mtp", action="store_true", help="Disable MTP speculative decoding")
     parser.add_argument("--mtp-depth", type=int, default=1, help="MTP speculative draft depth (default: 1; use 2-3 on Ultra)")
@@ -27,8 +28,9 @@ def main() -> None:
     print(f"Loading model from {args.model}...")
     engine = NemoChonkEngine(args.model, use_mtp=not args.no_mtp, mtp_depth=args.mtp_depth)
     mtp_tag = f"MTP depth={engine.mtp_depth}" if engine.mtp_active else "MTP off"
+    vis_tag = "Vision on" if engine.vision_active else "Vision off"
     print(
-        f"Loaded & warmed up in {engine.load_seconds:.1f}s | {mtp_tag} | "
+        f"Loaded & warmed up in {engine.load_seconds:.1f}s | {mtp_tag} | {vis_tag} | "
         f"Metal active: {engine.active_gb:.2f} GB"
     )
 
@@ -39,7 +41,16 @@ def main() -> None:
         max_tokens=args.max_tokens,
         reasoning_effort=args.reasoning_effort,
     )
-    messages = [{"role": "user", "content": args.prompt}]
+    if args.image is not None:
+        messages = [{
+            "role": "user",
+            "content": [
+                {"type": "image_path", "path": str(args.image)},
+                {"type": "text", "text": args.prompt},
+            ],
+        }]
+    else:
+        messages = [{"role": "user", "content": args.prompt}]
 
     in_think = False
     prefill_tps = 0.0

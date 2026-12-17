@@ -101,8 +101,9 @@ def load_model(model_dir: str | Path, lazy: bool = False) -> Tuple[Model, ModelA
     if args.quantization:
         apply_quantization_structure(model, args.quantization)
 
+    _AUX_FILES = {"mtp.safetensors", "vision.safetensors"}
     weight_files = sorted(
-        wf for wf in model_dir.glob("*.safetensors") if wf.name != "mtp.safetensors"
+        wf for wf in model_dir.glob("*.safetensors") if wf.name not in _AUX_FILES
     )
     if not weight_files:
         raise FileNotFoundError(f"No .safetensors files found in {model_dir}")
