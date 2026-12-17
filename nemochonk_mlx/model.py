@@ -28,10 +28,11 @@ from mlx_lm.models.switch_layers import SwitchLinear
 
 from .config import LayerSpec, ModelArgs
 from .kernels import (
-    causal_conv1d_step_silu,
     clamped_relu2_metal,
     gated_group_rms_norm_metal,
+    moe_route_compiled,
     wide_residual_read_compiled,
+    wide_residual_read_rmsnorm_metal,
     wide_residual_write_compiled,
 )
 
@@ -51,6 +52,11 @@ class WideResidualReadout(nn.Module):
 
     def __call__(self, streams: mx.array) -> mx.array:
         return wide_residual_read_compiled(streams, self.read_logit)
+
+    def read_normed(self, streams: mx.array, norm: nn.RMSNorm) -> mx.array:
+        return wide_residual_read_rmsnorm_metal(
+            streams, self.read_logit, norm.weight, norm.eps
+        )
 
 
 class WideResidualConnection(WideResidualReadout):
@@ -159,19 +165,14 @@ class MistralLatentMoE(nn.Module):
         )
 
     def _route(self, shortcut: mx.array) -> Tuple[mx.array, mx.array]:
-        logits = self.gate(shortcut.astype(mx.float32)).astype(mx.float32)
-        scores = mx.sigmoid(logits)
-        if self.use_load_balancing_bias:
-            bias = self.router_biases.astype(mx.float32)
-            keys = logits + bias if self.bias_space == "logit" else scores + bias
-        else:
-            keys = scores
-
-        inds = mx.argpartition(-keys, kth=self.top_k - 1, axis=-1)[..., : self.top_k]
-        topk_scores = mx.take_along_axis(scores, inds, axis=-1)
-        weights = (
-            topk_scores / mx.sum(topk_scores, axis=-1, keepdims=True)
-        ) * self.routed_scale
+        logits = self.gate(shortcut.astype(mx.float32))
+        inds, weights = moe_route_compiled(
+            logits,
+            self.router_biases if self.use_load_balancing_bias else None,
+            self.top_k,
+            self.routed_scale,
+            self.bias_space == "logit",
+        )
         return inds, weights.astype(shortcut.dtype)
 
     def __call__(self, ffn_input: mx.array, shortcut_input: mx.array) -> mx.array:
@@ -516,12 +517,12 @@ class MistralLarge5DecoderLayer(nn.Module):
         cache: Optional[Any] = None,
         indexer_cache: Optional[Dict[str, mx.array]] = None,
     ) -> mx.array:
-        attn_in = self.input_layernorm(self.attention_wide_residual(streams))
+        attn_in = self.attention_wide_residual.read_normed(streams, self.input_layernorm)
 
         shortcut_in = None
         if isinstance(self.mlp, MistralLatentMoE):
-            shortcut_in = self.mlp.shortcut_norm(
-                self.mlp.shortcut_wide_residual(streams)
+            shortcut_in = self.mlp.shortcut_wide_residual.read_normed(
+                streams, self.mlp.shortcut_norm
             )
 
         if self.spec.is_linear_attention:
@@ -534,7 +535,9 @@ class MistralLarge5DecoderLayer(nn.Module):
         streams = self.attention_wide_residual.write(streams, attn_out)
 
         if self.mlp is not None:
-            ffn_in = self.post_attention_layernorm(self.ffn_wide_residual(streams))
+            ffn_in = self.ffn_wide_residual.read_normed(
+                streams, self.post_attention_layernorm
+            )
             if isinstance(self.mlp, MistralLatentMoE):
                 ffn_out = self.mlp(ffn_in, shortcut_in)
             else:
@@ -580,7 +583,7 @@ class MistralLarge5Model(nn.Module):
         for layer, c, ic in zip(self.layers, cache, indexer_caches):
             streams = layer(streams, mask=None, cache=c, indexer_cache=ic)
 
-        return self.norm(self.wide_residual_readout(streams))
+        return self.wide_residual_readout.read_normed(streams, self.norm)
 
 
 class Model(nn.Module):

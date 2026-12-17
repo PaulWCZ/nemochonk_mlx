@@ -12,6 +12,9 @@ dependencies = [
     "mistral-common>=1.13.0",
 ]
 
+[project.scripts]
+nemochonk-serve = "nemochonk_mlx.server:main"
+
 [tool.setuptools.packages.find]
 include = ["nemochonk_mlx*"]
 

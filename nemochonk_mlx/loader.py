@@ -21,7 +21,7 @@ def apply_quantization_structure(model: Model, quant_cfg: dict) -> None:
     mode = quant_cfg.get("preset", "mxfp4")
 
     if mode == "mxfp4":
-        # Routed experts en MXFP4 natif (4-bit, group_size=32, mode='mxfp4')
+        # Routed experts in native MXFP4 (4-bit, group_size=32, mode='mxfp4')
         nn.quantize(
             model,
             group_size=32,
@@ -29,15 +29,16 @@ def apply_quantization_structure(model: Model, quant_cfg: dict) -> None:
             mode="mxfp4",
             class_predicate=lambda p, m: ".experts." in p and hasattr(m, "to_quantized"),
         )
-        # Optionnel: couches non-experts quantifiées en 4-bit affine
+        # Optional: quantize non-expert trunk (affine 4-bit or MXFP8 8-bit)
         non_expert_bits = quant_cfg.get("non_expert_bits")
         if non_expert_bits is not None:
-            gs = quant_cfg.get("non_expert_group_size", 64)
+            ne_mode = quant_cfg.get("non_expert_mode", "affine")
+            gs = quant_cfg.get("non_expert_group_size", 32 if ne_mode == "mxfp8" else 64)
             nn.quantize(
                 model,
                 group_size=gs,
                 bits=non_expert_bits,
-                mode="affine",
+                mode=ne_mode,
                 class_predicate=lambda p, m: _is_quantizable_non_expert(p, m, gs),
             )
     elif mode == "q3-mixed":

@@ -7,6 +7,8 @@ from nemochonk_mlx.kernels import (
     causal_conv1d_step_silu,
     clamped_relu2_metal,
     gated_group_rms_norm_metal,
+    wide_residual_read_compiled,
+    wide_residual_read_rmsnorm_metal,
 )
 
 
@@ -53,3 +55,19 @@ def test_causal_conv1d_step_silu_parity():
     mx.eval(ref, got)
     max_diff = mx.max(mx.abs(ref - got)).item()
     assert max_diff < 1e-5, f"max_diff={max_diff}"
+
+
+def test_wide_residual_read_rmsnorm_metal_parity():
+    mx.random.seed(3)
+    B, T, S, D = 2, 5, 3, 3072
+    for dtype in (mx.float32, mx.bfloat16):
+        streams = mx.random.normal((B, T, S, D)).astype(dtype)
+        read_logit = mx.array([0.2, -0.5, 0.8], dtype=mx.float32)
+        w = (mx.random.normal((D,)) * 0.2 + 1.0).astype(dtype)
+
+        ref = mx.fast.rms_norm(wide_residual_read_compiled(streams, read_logit), w, 1e-5)
+        got = wide_residual_read_rmsnorm_metal(streams, read_logit, w, 1e-5)
+        mx.eval(ref, got)
+        max_diff = mx.max(mx.abs(ref.astype(mx.float32) - got.astype(mx.float32))).item()
+        tol = 1e-4 if dtype == mx.float32 else 0.05
+        assert max_diff < tol, f"dtype={dtype}: max_diff={max_diff}"

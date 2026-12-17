@@ -164,7 +164,7 @@ def test_convert_and_load_all_modes(tmp_path: Path):
     tokens = mx.array([[1, 7, 13, 42, 9]], dtype=mx.int32)
     outputs = {}
 
-    for mode in ("mxfp4", "mxfp4-q4", "q3-mixed"):
+    for mode in ("mxfp4", "mxfp4-mxfp8", "mxfp4-q4", "q3-mixed"):
         dst = tmp_path / f"mlx_{mode}"
         convert_checkpoint(src_dir=src, dst_dir=dst, mode=mode)
 

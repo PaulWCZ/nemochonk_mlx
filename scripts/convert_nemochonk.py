@@ -188,14 +188,22 @@ def _write_maybe_quant(
     do_quant: bool,
     bits: int,
     group_size: int,
+    qmode: str = "affine",
 ) -> None:
     if do_quant and _should_quantize_non_expert(mlx_key, tensor, group_size):
         base = mlx_key.removesuffix(".weight")
-        qw, qs, qb = mx.quantize(tensor, group_size=group_size, bits=bits, mode="affine")
-        mx.eval(qw, qs, qb)
-        writer.add(f"{base}.weight", qw)
-        writer.add(f"{base}.scales", qs)
-        writer.add(f"{base}.biases", qb)
+        res = mx.quantize(tensor, group_size=group_size, bits=bits, mode=qmode)
+        if len(res) == 3:
+            qw, qs, qb = res
+            mx.eval(qw, qs, qb)
+            writer.add(f"{base}.weight", qw)
+            writer.add(f"{base}.scales", qs)
+            writer.add(f"{base}.biases", qb)
+        else:
+            qw, qs = res
+            mx.eval(qw, qs)
+            writer.add(f"{base}.weight", qw)
+            writer.add(f"{base}.scales", qs)
     else:
         mx.eval(tensor)
         writer.add(mlx_key, tensor)
@@ -220,11 +228,19 @@ def convert_checkpoint(
 
     if mode == "mxfp4":
         quant_cfg = {"preset": "mxfp4", "non_expert_bits": None}
+    elif mode == "mxfp4-mxfp8":
+        quant_cfg = {
+            "preset": "mxfp4",
+            "non_expert_bits": 8,
+            "non_expert_group_size": 32,
+            "non_expert_mode": "mxfp8",
+        }
     elif mode == "mxfp4-q4":
         quant_cfg = {
             "preset": "mxfp4",
             "non_expert_bits": non_expert_bits,
             "non_expert_group_size": non_expert_group_size,
+            "non_expert_mode": "affine",
         }
     elif mode == "q3-mixed":
         quant_cfg = {
@@ -327,11 +343,12 @@ def convert_checkpoint(
     do_quant_ne = quant_cfg.get("non_expert_bits") is not None
     ne_bits = quant_cfg.get("non_expert_bits", 4)
     ne_gs = quant_cfg.get("non_expert_group_size", 64)
+    ne_mode = quant_cfg.get("non_expert_mode", "affine")
 
     print(f"[1/4] Converting {len(direct_keys)} direct non-expert tensors (mode={mode})...")
     for src_key, mlx_key in sorted(direct_keys, key=lambda x: x[1]):
         t = get_tensor_mx(src_key)
-        _write_maybe_quant(writer, mlx_key, t, do_quant_ne, ne_bits, ne_gs)
+        _write_maybe_quant(writer, mlx_key, t, do_quant_ne, ne_bits, ne_gs, ne_mode)
 
     print("[2/4] Fusing GEMM projections (wqkv_gate, w_decay_beta, qkv_proj, wk_weights_proj)...")
     for b in sorted(gdp_qkv_gate_groups):
@@ -340,7 +357,7 @@ def convert_checkpoint(
             [get_tensor_mx(g[n]) for n in ("wq", "wk", "wv", "wo_gate")], axis=0
         )
         _write_maybe_quant(
-            writer, f"model.layers.{b}.self_attn.wqkv_gate.weight", fused, do_quant_ne, ne_bits, ne_gs
+            writer, f"model.layers.{b}.self_attn.wqkv_gate.weight", fused, do_quant_ne, ne_bits, ne_gs, ne_mode
         )
 
     for b in sorted(gdp_decay_beta_groups):
@@ -349,7 +366,7 @@ def convert_checkpoint(
             [get_tensor_mx(g["w_decay"]), get_tensor_mx(g["w_beta"])], axis=0
         )
         _write_maybe_quant(
-            writer, f"model.layers.{b}.self_attn.w_decay_beta.weight", fused, do_quant_ne, ne_bits, ne_gs
+            writer, f"model.layers.{b}.self_attn.w_decay_beta.weight", fused, do_quant_ne, ne_bits, ne_gs, ne_mode
         )
 
     for b in sorted(dsa_qkv_groups):
@@ -358,7 +375,7 @@ def convert_checkpoint(
             [get_tensor_mx(g[n]) for n in ("wq", "wk", "wv")], axis=0
         )
         _write_maybe_quant(
-            writer, f"model.layers.{b}.self_attn.qkv_proj.weight", fused, do_quant_ne, ne_bits, ne_gs
+            writer, f"model.layers.{b}.self_attn.qkv_proj.weight", fused, do_quant_ne, ne_bits, ne_gs, ne_mode
         )
 
     for b in sorted(idx_kw_groups):
@@ -373,6 +390,7 @@ def convert_checkpoint(
             do_quant_ne,
             ne_bits,
             ne_gs,
+            ne_mode,
         )
 
     print(f"[3/4] Merging {len(conv_groups)} GDP depthwise Conv1d layers...")
@@ -395,7 +413,7 @@ def convert_checkpoint(
         s_list = [get_tensor_np(exp_map[e]["weight_scale"]) for e in range(n_exp)]
         base = f"model.layers.{block_idx}.mlp.experts.{proj}"
 
-        if mode in ("mxfp4", "mxfp4-q4"):
+        if mode in ("mxfp4", "mxfp4-mxfp8", "mxfp4-q4"):
             w_u32 = _repack_mxfp4_u8_to_u32(np.stack(w_list, axis=0))
             s_mx = mx.array(np.ascontiguousarray(np.stack(s_list, axis=0), dtype=np.uint8))
             mx.eval(w_u32, s_mx)
@@ -443,7 +461,7 @@ def main():
     parser.add_argument("--dst", type=Path, required=True, help="Output MLX model dir")
     parser.add_argument(
         "--mode",
-        choices=["mxfp4", "mxfp4-q4", "q3-mixed"],
+        choices=["mxfp4", "mxfp4-mxfp8", "mxfp4-q4", "q3-mixed"],
         default="q3-mixed",
         help="Target quantization preset (q3-mixed recommended for 64 GB Macs)",
     )

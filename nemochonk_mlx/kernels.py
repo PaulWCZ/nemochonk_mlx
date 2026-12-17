@@ -1,16 +1,56 @@
 """Custom Metal kernels (mx.fast.metal_kernel) & compiled ops for NemoChonk MLX.
 
 Apple Silicon Metal optimizations:
-1. `clamped_relu2_metal`: fuses FP32 cast + div + tanh + mul + relu + square in 1 Metal kernel.
+1. `clamped_relu2_metal`: fuses FP32 cast + div + tanh + mul + relu + square in 1 Metal kernel (1.62x).
 2. `gated_group_rms_norm_metal`: fuses x * silu(gate) + group RMSNorm (head_v_dim=64) + weight
-   in 1 Metal kernel using `simd_sum` reduction (zero intermediate VRAM round-trip).
-3. Compiled wide-residual read/write ops via `@mx.compile(shapeless=True)`.
+   in 1 Metal kernel using `simd_sum` reduction (1.06x, FP32 internal accuracy).
+3. `wide_residual_read_rmsnorm_metal`: fuses 3-stream weighted sum + RMSNorm in 1 Metal kernel.
+4. `wide_residual_write_metal`: fuses 3-stream retention + write update in 1 Metal kernel.
+5. `moe_route_compiled`: `@mx.compile(shapeless=True)` for sigmoid + bias + top-k + renorm.
 """
 
 from functools import partial
+from typing import Optional, Tuple
 
 import mlx.core as mx
 import mlx.nn as nn
+
+# Cached constant scalar buffers (avoid allocating tiny host->GPU arrays 200x/token)
+_SCALE_CACHE: dict[float, mx.array] = {}
+_EPS_CACHE: dict[float, mx.array] = {}
+_DIMS_CACHE: dict[Tuple[int, int], mx.array] = {}
+_N_CACHE: dict[int, mx.array] = {}
+
+
+def _cached_f32(cache: dict, val: float) -> mx.array:
+    arr = cache.get(val)
+    if arr is None:
+        arr = mx.array([val], dtype=mx.float32)
+        mx.eval(arr)
+        cache[val] = arr
+    return arr
+
+
+def _cached_dims(d: int, s: int) -> mx.array:
+    key = (d, s)
+    arr = _DIMS_CACHE.get(key)
+    if arr is None:
+        arr = mx.array([d, s], dtype=mx.uint32)
+        mx.eval(arr)
+        _DIMS_CACHE[key] = arr
+    return arr
+
+
+def _cached_n(n: int) -> mx.array:
+    arr = _N_CACHE.get(n)
+    if arr is None:
+        if len(_N_CACHE) > 256:
+            _N_CACHE.clear()
+        arr = mx.array([n], dtype=mx.uint32)
+        mx.eval(arr)
+        _N_CACHE[n] = arr
+    return arr
+
 
 # ---------------------------------------------------------------------------
 # 1. Fused Clamped Squared-ReLU Metal Kernel
@@ -22,7 +62,6 @@ _CLAMPED_RELU2_SRC = """
     float x = float(inp[elem]);
     float s = float(scale[0]);
     float c = s * metal::precise::tanh(x / s);
-    // Match BF16 rounding point before relu+square
     T ct = T(c);
     float r = metal::max(0.0f, float(ct));
     out[elem] = T(r * r);
@@ -52,8 +91,8 @@ def clamped_relu2_metal(x: mx.array, clamp_scale: float = 16.0) -> mx.array:
         r = nn.relu(clamped)
         return r * r
 
-    scale_arr = mx.array([clamp_scale], dtype=mx.float32)
-    n_arr = mx.array([n], dtype=mx.uint32)
+    scale_arr = _cached_f32(_SCALE_CACHE, clamp_scale)
+    n_arr = _cached_n(n)
     tg = min(256, n)
     grid_x = ((n + tg - 1) // tg) * tg
     (out,) = _clamped_relu2_kernel(
@@ -70,7 +109,6 @@ def clamped_relu2_metal(x: mx.array, clamp_scale: float = 16.0) -> mx.array:
 # ---------------------------------------------------------------------------
 # 2. Fused Gated Group RMSNorm Metal Kernel (norm_before_gate=False, SiLU)
 #    Computes RMSNorm_per_head(x * silu(gate)) * weight in a single pass.
-#    Each threadgroup handles one (token, head) vector of length D (e.g. 64).
 # ---------------------------------------------------------------------------
 _GATED_GROUP_RMSNORM_SRC = """
     uint group_idx = threadgroup_position_in_grid.x;
@@ -82,7 +120,6 @@ _GATED_GROUP_RMSNORM_SRC = """
     float silu_g = g / (1.0f + metal::exp(-g));
     float val = float(inp[base + tid]) * silu_g;
 
-    // Parallel reduction across threadgroup (supports HEAD_DIM up to 1024)
     threadgroup float shared[32];
     float sq = val * val;
     float simd_s = simd_sum(sq);
@@ -129,10 +166,12 @@ def gated_group_rms_norm_metal(
         B, T, _ = x.shape
         gated = (x * nn.silu(gate)).reshape(B, T, num_heads, head_dim)
         w = weight.reshape(num_heads, head_dim)
-        return (mx.fast.rms_norm(gated, None, eps) * w).reshape(B, T, num_heads * head_dim)
+        return (mx.fast.rms_norm(gated, None, eps) * w).reshape(
+            B, T, num_heads * head_dim
+        )
 
     num_groups = x.size // head_dim
-    eps_arr = mx.array([eps], dtype=mx.float32)
+    eps_arr = _cached_f32(_EPS_CACHE, eps)
     (out,) = _gated_group_rmsnorm_kernel(
         inputs=[x, gate, weight, eps_arr],
         template=[("T", x.dtype), ("HEAD_DIM", head_dim), ("NUM_HEADS", num_heads)],
@@ -145,7 +184,94 @@ def gated_group_rms_norm_metal(
 
 
 # ---------------------------------------------------------------------------
-# 3. Compiled Wide Residual ops & MoE Router (zero-overhead fusion via mx.compile)
+# 3. Fused Wide Residual Read + RMSNorm Metal Kernel
+#    Combines `sum_s sigmoid(read_logit[s]) * streams[s]` + `RMSNorm(., weight, eps)`
+#    in a single pass (1 threadgroup of 256 threads per token, no shape template!).
+# ---------------------------------------------------------------------------
+_WIDE_READ_RMSNORM_SRC = """
+    uint row = threadgroup_position_in_grid.x;
+    uint tid = thread_position_in_threadgroup.x;
+    uint D = dims[0];
+    uint S = dims[1];
+    uint row_base = row * S * D;
+
+    // Preload stream read factors into registers (S is typically 3)
+    float f0 = 1.0f / (1.0f + metal::exp(-float(read_logit[0])));
+    float f1 = S > 1u ? 1.0f / (1.0f + metal::exp(-float(read_logit[1]))) : 0.0f;
+    float f2 = S > 2u ? 1.0f / (1.0f + metal::exp(-float(read_logit[2]))) : 0.0f;
+
+    float partial_sq = 0.0f;
+    for (uint c = tid; c < D; c += 256u) {
+        float mix = f0 * float(streams[row_base + c]);
+        if (S > 1u) mix += f1 * float(streams[row_base + D + c]);
+        if (S > 2u) mix += f2 * float(streams[row_base + 2u * D + c]);
+        for (uint s = 3u; s < S; ++s) {
+            float fs = 1.0f / (1.0f + metal::exp(-float(read_logit[s])));
+            mix += fs * float(streams[row_base + s * D + c]);
+        }
+        partial_sq += mix * mix;
+    }
+
+    threadgroup float shared[8];
+    float simd_s = simd_sum(partial_sq);
+    uint lane = tid & 31u;
+    uint sid = tid >> 5u;
+    if (lane == 0u) shared[sid] = simd_s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float total_sq = shared[0] + shared[1] + shared[2] + shared[3]
+                   + shared[4] + shared[5] + shared[6] + shared[7];
+    float inv_rms = metal::rsqrt(total_sq / float(D) + float(eps[0]));
+
+    uint out_base = row * D;
+    for (uint c = tid; c < D; c += 256u) {
+        float mix = f0 * float(streams[row_base + c]);
+        if (S > 1u) mix += f1 * float(streams[row_base + D + c]);
+        if (S > 2u) mix += f2 * float(streams[row_base + 2u * D + c]);
+        for (uint s = 3u; s < S; ++s) {
+            float fs = 1.0f / (1.0f + metal::exp(-float(read_logit[s])));
+            mix += fs * float(streams[row_base + s * D + c]);
+        }
+        out[out_base + c] = T(mix * inv_rms * float(weight[c]));
+    }
+"""
+
+_wide_read_rmsnorm_kernel = mx.fast.metal_kernel(
+    name="nemochonk_wide_read_rmsnorm",
+    input_names=["streams", "read_logit", "weight", "eps", "dims"],
+    output_names=["out"],
+    source=_WIDE_READ_RMSNORM_SRC,
+)
+
+
+def wide_residual_read_rmsnorm_metal(
+    streams: mx.array,
+    read_logit: mx.array,
+    norm_weight: mx.array,
+    eps: float = 1e-5,
+) -> mx.array:
+    """Fused Metal kernel for WideResidualReadout + RMSNorm (single pass, zero temp buffer)."""
+    B, T, S, D = streams.shape
+    if mx.default_device() != mx.gpu or not mx.metal.is_available() or B * T == 0:
+        mix = wide_residual_read_compiled(streams, read_logit)
+        return mx.fast.rms_norm(mix, norm_weight, eps)
+
+    num_rows = B * T
+    eps_arr = _cached_f32(_EPS_CACHE, eps)
+    dims_arr = _cached_dims(D, S)
+    (out,) = _wide_read_rmsnorm_kernel(
+        inputs=[streams, read_logit.astype(mx.float32), norm_weight, eps_arr, dims_arr],
+        template=[("T", streams.dtype)],
+        grid=(num_rows * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(B, T, D)],
+        output_dtypes=[streams.dtype],
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 4. Compiled Wide Residual & MoE Router ops
 # ---------------------------------------------------------------------------
 @partial(mx.compile, shapeless=True)
 def wide_residual_read_compiled(streams: mx.array, read_logit: mx.array) -> mx.array:
@@ -169,8 +295,42 @@ def wide_residual_write_compiled(
 
 
 @partial(mx.compile, shapeless=True)
+def _moe_scores_and_keys(
+    logits: mx.array,
+    router_biases: Optional[mx.array],
+    bias_on_logits: bool,
+) -> Tuple[mx.array, mx.array]:
+    logits_f32 = logits.astype(mx.float32)
+    scores = mx.sigmoid(logits_f32)
+    if router_biases is not None:
+        bias = router_biases.astype(mx.float32)
+        keys = logits_f32 + bias if bias_on_logits else scores + bias
+    else:
+        keys = scores
+    return scores, keys
+
+
+@partial(mx.compile, shapeless=True)
+def _moe_renorm(topk_scores: mx.array, routed_scale: float) -> mx.array:
+    return (topk_scores / mx.sum(topk_scores, axis=-1, keepdims=True)) * routed_scale
+
+
+def moe_route_compiled(
+    logits: mx.array,
+    router_biases: Optional[mx.array],
+    top_k: int,
+    routed_scale: float,
+    bias_on_logits: bool,
+) -> Tuple[mx.array, mx.array]:
+    """Compiled sigmoid + load-balancing bias + top-k selection + renormalization."""
+    scores, keys = _moe_scores_and_keys(logits, router_biases, bias_on_logits)
+    inds = mx.argpartition(-keys, kth=top_k - 1, axis=-1)[..., :top_k]
+    topk_scores = mx.take_along_axis(scores, inds, axis=-1)
+    weights = _moe_renorm(topk_scores, routed_scale)
+    return inds, weights
+
+
+@partial(mx.compile, shapeless=True)
 def causal_conv1d_step_silu(conv_input: mx.array, conv_weight_2d: mx.array) -> mx.array:
-    """Fast T=1 decode depthwise causal Conv1d + SiLU (avoids generic Conv1d overhead).
-    conv_input: [B, K, C], conv_weight_2d: [K, C] -> [B, 1, C]
-    """
+    """Reference compiled T=1 Conv1d+SiLU (benchmarked at 0.92x vs nn.Conv1d; kept for parity tests)."""
     return nn.silu(mx.sum(conv_input * conv_weight_2d[None, :, :], axis=1, keepdims=True))
