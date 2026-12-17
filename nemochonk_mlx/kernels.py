@@ -18,7 +18,7 @@ import mlx.nn as nn
 # ---------------------------------------------------------------------------
 _CLAMPED_RELU2_SRC = """
     uint elem = thread_position_in_grid.x;
-    if (elem >= N) return;
+    if (elem >= n_elems[0]) return;
     float x = float(inp[elem]);
     float s = float(scale[0]);
     float c = s * metal::precise::tanh(x / s);
@@ -30,14 +30,18 @@ _CLAMPED_RELU2_SRC = """
 
 _clamped_relu2_kernel = mx.fast.metal_kernel(
     name="nemochonk_clamped_relu2",
-    input_names=["inp", "scale"],
+    input_names=["inp", "scale", "n_elems"],
     output_names=["out"],
     source=_CLAMPED_RELU2_SRC,
 )
 
 
 def clamped_relu2_metal(x: mx.array, clamp_scale: float = 16.0) -> mx.array:
-    """Fused Metal kernel for `relu(scale * tanh(x.float() / scale))^2`."""
+    """Fused Metal kernel for `relu(scale * tanh(x.float() / scale))^2`.
+
+    Note: `n_elems` is passed as a runtime scalar (not a template arg) so Metal
+    compiles this shader ONCE regardless of prompt length T.
+    """
     n = x.size
     if n == 0:
         return x
@@ -49,11 +53,12 @@ def clamped_relu2_metal(x: mx.array, clamp_scale: float = 16.0) -> mx.array:
         return r * r
 
     scale_arr = mx.array([clamp_scale], dtype=mx.float32)
+    n_arr = mx.array([n], dtype=mx.uint32)
     tg = min(256, n)
     grid_x = ((n + tg - 1) // tg) * tg
     (out,) = _clamped_relu2_kernel(
-        inputs=[x, scale_arr],
-        template=[("T", x.dtype), ("N", n)],
+        inputs=[x, scale_arr, n_arr],
+        template=[("T", x.dtype)],
         grid=(grid_x, 1, 1),
         threadgroup=(tg, 1, 1),
         output_shapes=[x.shape],
