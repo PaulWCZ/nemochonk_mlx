@@ -1,0 +1,20 @@
+[project]
+name = "nemochonk-mlx"
+version = "0.1.0"
+description = "Port of Mistral 5 Nano Preview (NemoChonk-95B-A7B) to Apple Silicon MLX"
+requires-python = ">=3.11"
+dependencies = [
+    "mlx>=0.32.0",
+    "mlx-lm>=0.32.0",
+    "safetensors>=0.4.0",
+    "numpy>=1.26.0",
+    "huggingface-hub>=0.25.0",
+    "mistral-common>=1.13.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["nemochonk_mlx*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

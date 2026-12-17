@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+.pytest_cache/
+*.egg-info/
+models/
+weights/
+*.safetensors
+reference/vllm_repo/
+reference/tekken.json
+reference/consolidated.safetensors.index.json
+reference/tensor_specs.json
+reference/hf_tree.json

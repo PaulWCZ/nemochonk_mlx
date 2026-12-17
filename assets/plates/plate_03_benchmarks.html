@@ -1,0 +1,152 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+@font-face { font-family: "Suisse Intl"; src: url("file:///Users/paulwitczak/Documents/Projets/PaulWCZ_Portfolio/da/assets/fonts/SuisseIntl-Regular.woff2") format("woff2"); font-weight: 400; }
+@font-face { font-family: "Suisse Intl"; src: url("file:///Users/paulwitczak/Documents/Projets/PaulWCZ_Portfolio/da/assets/fonts/SuisseIntl-Bold.woff2") format("woff2"); font-weight: 700; }
+@font-face { font-family: "Suisse Works"; src: url("file:///Users/paulwitczak/Documents/Projets/PaulWCZ_Portfolio/da/assets/fonts/SuisseWorks-RegularItalic-WebS.woff2") format("woff2"); font-weight: 400; font-style: italic; }
+@font-face { font-family: "IBM Plex Mono"; src: url("file:///Users/paulwitczak/Documents/Projets/PaulWCZ_Portfolio/da/assets/fonts/ibm-plex-mono-latin-400.woff2") format("woff2"); font-weight: 400; }
+@font-face { font-family: "IBM Plex Mono"; src: url("file:///Users/paulwitczak/Documents/Projets/PaulWCZ_Portfolio/da/assets/fonts/ibm-plex-mono-latin-500.woff2") format("woff2"); font-weight: 500; }
+
+:root {
+  --accent: #9e2b25;
+  --accent-surface: #f2dfdd;
+  --secondary: #1e3a5f;
+  --paper: #fefcf8;
+  --vellum: #f8f4ec;
+  --archive: #efe7da;
+  --desk: #e3dacb;
+  --ink: #1c1917;
+  --muted: #615a52;
+  --hairline: #d6ccbd;
+  --border-strong: #8b8175;
+  --sans: "Suisse Intl", -apple-system, sans-serif;
+  --serif: "Suisse Works", Georgia, serif;
+  --mono: "IBM Plex Mono", ui-monospace, monospace;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  width: 1600px; height: 900px; overflow: hidden;
+  background: var(--desk); color: var(--ink);
+  font-family: var(--sans); -webkit-font-smoothing: antialiased;
+  display: flex; align-items: center; justify-content: center;
+}
+.frame {
+  width: 1528px; height: 828px;
+  background: var(--paper);
+  border: 1.5px solid var(--border-strong);
+  position: relative; overflow: hidden;
+  display: flex; flex-direction: column;
+}
+.frame::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  opacity: 0.052; mix-blend-mode: multiply;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 240 240' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.88' numOctaves='4' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-size: 200px 200px;
+}
+.topbar {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 15px 36px; border-bottom: 1px solid var(--hairline);
+  background: var(--vellum); font-family: var(--mono);
+  font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted);
+}
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); margin-right: 8px; }
+.footer {
+  margin-top: auto; padding: 13px 36px; border-top: 1px solid var(--hairline);
+  background: var(--vellum); display: flex; justify-content: space-between;
+  font-family: var(--mono); font-size: 11px; color: var(--muted); letter-spacing: 0.05em;
+}
+em { font-family: var(--serif); font-style: italic; font-weight: 400; color: var(--accent); }
+
+.head { padding: 30px 36px 22px; border-bottom: 1px solid var(--hairline); display: flex; justify-content: space-between; align-items: flex-end; }
+h1 { font-size: 44px; font-weight: 700; letter-spacing: -0.03em; }
+.sub { margin-top: 8px; font-family: var(--mono); font-size: 13px; color: var(--muted); }
+.grid { flex: 1; display: grid; grid-template-columns: 1.25fr 1fr; }
+.col { padding: 28px 36px; display: flex; flex-direction: column; gap: 18px; }
+.col:first-child { border-right: 1px solid var(--hairline); }
+.col:last-child { background: var(--vellum); }
+.sec { font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); border-bottom: 1px solid var(--hairline); padding-bottom: 8px; display: flex; justify-content: space-between; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th { font-family: var(--mono); font-size: 10px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted); text-align: left; padding: 10px 8px; border-bottom: 1.5px solid var(--border-strong); }
+td { padding: 14px 8px; border-bottom: 1px solid var(--hairline); vertical-align: middle; }
+.mono { font-family: var(--mono); }
+.badge { display: inline-block; font-family: var(--mono); font-size: 10px; padding: 3px 8px; text-transform: uppercase; letter-spacing: 0.05em; }
+.b-ok { background: var(--accent-surface); color: var(--accent); font-weight: 500; }
+.b-no { background: var(--archive); color: var(--muted); }
+.log-card { background: var(--paper); border: 1px solid var(--hairline); padding: 14px 18px; font-size: 13.5px; line-height: 1.55; }
+.log-title { font-family: var(--mono); font-size: 11px; color: var(--accent); font-weight: 500; text-transform: uppercase; margin-bottom: 4px; }
+</style></head><body>
+<div class="frame">
+  <div class="topbar">
+    <div><span class="dot"></span>ENGINEERING LOG · REAL MEASUREMENTS &amp; BUGS</div>
+    <div>PLATE 03 · WHAT WORKED, WHAT WE THREW AWAY</div>
+  </div>
+  <div class="head">
+    <div>
+      <h1>Metal optimizations <em>measured</em>, not guessed</h1>
+      <div class="sub">Micro-benchmarks at real 95B shapes on M4 Pro + real snags hit along the way</div>
+    </div>
+    <div style="font-family:var(--mono);font-size:12px;color:var(--secondary);font-weight:500;">~75–80% OF MEMORY BANDWIDTH CEILING</div>
+  </div>
+  <div class="grid">
+    <div class="col">
+      <div class="sec"><span>MICRO-BENCHMARKS ON M4 PRO</span><span>TIME PER CALL</span></div>
+      <table>
+        <thead>
+          <tr><th>Operation (95B shapes)</th><th>Baseline</th><th>Optimized</th><th>Speedup</th><th>Verdict</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>clamped_relu2</strong><br><span class="mono" style="font-size:11px;color:var(--muted);">Custom Metal kernel</span></td>
+            <td class="mono">0.251 ms</td>
+            <td class="mono"><strong>0.155 ms</strong></td>
+            <td class="mono" style="color:var(--accent);font-weight:500;">1.62×</td>
+            <td><span class="badge b-ok">Kept</span></td>
+          </tr>
+          <tr>
+            <td><strong>gated_group_rms_norm</strong><br><span class="mono" style="font-size:11px;color:var(--muted);">Metal kernel simd_sum</span></td>
+            <td class="mono">0.186 ms</td>
+            <td class="mono"><strong>0.176 ms</strong></td>
+            <td class="mono" style="color:var(--accent);font-weight:500;">1.06×</td>
+            <td><span class="badge b-ok">Kept</span></td>
+          </tr>
+          <tr>
+            <td><strong>GDP wqkv_gate (Q4)</strong><br><span class="mono" style="font-size:11px;color:var(--muted);">1 fused GEMM vs 4</span></td>
+            <td class="mono">0.462 ms</td>
+            <td class="mono"><strong>0.430 ms</strong></td>
+            <td class="mono" style="color:var(--accent);font-weight:500;">1.07×</td>
+            <td><span class="badge b-ok">Kept</span></td>
+          </tr>
+          <tr>
+            <td><strong>GDP Conv1d+SiLU T=1</strong><br><span class="mono" style="font-size:11px;color:var(--muted);">@mx.compile vs nn.Conv1d</span></td>
+            <td class="mono"><strong>0.166 ms</strong></td>
+            <td class="mono">0.181 ms</td>
+            <td class="mono" style="color:var(--muted);">0.92×</td>
+            <td><span class="badge b-no">Dropped</span></td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="log-card" style="margin-top:auto;">
+        <div class="log-title" style="color:var(--secondary);">NEXT BIG LEVER: +50% TO 2× (80–100 TOK/S)</div>
+        We are already memory-bandwidth bound (273 GB/s on M4 Pro). The next jump isn't rewriting in Rust/C++ — it's enabling Mistral's native <strong>MTP speculative decoding (depth=3)</strong>, already trained and shipped in the checkpoint.
+      </div>
+    </div>
+    <div class="col">
+      <div class="sec"><span>3 REAL SNAGS CAUGHT ALONG THE WAY</span><span>DAY-0 DEBUGGING</span></div>
+      <div class="log-card">
+        <div class="log-title">01 · Tekken v15 Tokenizer</div>
+        <code>mistral-common 1.9.1</code> crashed with <code>Unknown version: v15</code>. Fixed by upgrading to <code>1.13.1</code>, which also handles <code>reasoning_effort</code>.
+      </div>
+      <div class="log-card">
+        <div class="log-title">02 · Streaming BF16 Safetensors</div>
+        <code>safe_open(framework="mlx")</code> rejected <code>bfloat16</code>. Replaced with a 35-line pure Python <code>mmap</code> reader (<code>uint16 → bfloat16</code>).
+      </div>
+      <div class="log-card">
+        <div class="log-title">03 · RMSNormGated Operation Order</div>
+        In GDP layers, Mistral computes <code>RMSNorm(x * silu(gate))</code> (<code>norm_before_gate=False</code>), not <code>RMSNorm(x) * silu(gate)</code>.
+      </div>
+    </div>
+  </div>
+  <div class="footer">
+    <span>FULL ENGINEERING LOG IN JOURNAL.MD</span>
+    <span>PAULWCZ · NEMOCHONK_MLX</span>
+  </div>
+</div>
+</body></html>

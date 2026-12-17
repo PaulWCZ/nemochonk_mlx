@@ -1,0 +1,55 @@
+"""Tests de parité numérique exacte pour nos Custom Metal Kernels."""
+
+import mlx.core as mx
+import mlx.nn as nn
+
+from nemochonk_mlx.kernels import (
+    causal_conv1d_step_silu,
+    clamped_relu2_metal,
+    gated_group_rms_norm_metal,
+)
+
+
+def test_clamped_relu2_metal_parity():
+    mx.random.seed(0)
+    for dtype in (mx.float32, mx.bfloat16):
+        x = (mx.random.normal((4, 10, 4096)) * 5.0).astype(dtype)
+        ref = nn.relu((16.0 * mx.tanh(x.astype(mx.float32) / 16.0)).astype(dtype))
+        ref = ref * ref
+        got = clamped_relu2_metal(x, clamp_scale=16.0)
+        mx.eval(ref, got)
+        max_diff = mx.max(mx.abs(ref.astype(mx.float32) - got.astype(mx.float32))).item()
+        tol = 1e-4 if dtype == mx.float32 else 2.0  # bf16 rounding at ~256
+        assert max_diff < tol, f"dtype={dtype}: max_diff={max_diff}"
+
+
+def test_gated_group_rms_norm_metal_parity():
+    mx.random.seed(1)
+    B, T, H, D = 2, 5, 24, 64
+    for dtype in (mx.float32, mx.bfloat16):
+        x = mx.random.normal((B, T, H * D)).astype(dtype)
+        gate = mx.random.normal((B, T, H * D)).astype(dtype)
+        w = (mx.random.normal((H * D,)) * 0.5 + 1.0).astype(dtype)
+
+        ref = (
+            mx.fast.rms_norm((x * nn.silu(gate)).reshape(B, T, H, D), None, 1e-5)
+            * w.reshape(H, D)
+        ).reshape(B, T, H * D)
+        got = gated_group_rms_norm_metal(x, gate, w, num_heads=H, head_dim=D, eps=1e-5)
+        mx.eval(ref, got)
+        max_diff = mx.max(mx.abs(ref.astype(mx.float32) - got.astype(mx.float32))).item()
+        tol = 1e-4 if dtype == mx.float32 else 0.1  # 1 ULP in bf16 around ~8.0 is 0.0625
+        assert max_diff < tol, f"dtype={dtype}: max_diff={max_diff}"
+
+
+def test_causal_conv1d_step_silu_parity():
+    mx.random.seed(2)
+    B, K, C = 1, 4, 128
+    conv = nn.Conv1d(C, C, kernel_size=K, groups=C, bias=False)
+    x = mx.random.normal((B, K, C))
+    ref = nn.silu(conv(x))
+    w_2d = conv.weight.squeeze(-1).T  # [K, C]
+    got = causal_conv1d_step_silu(x, w_2d)
+    mx.eval(ref, got)
+    max_diff = mx.max(mx.abs(ref - got)).item()
+    assert max_diff < 1e-5, f"max_diff={max_diff}"

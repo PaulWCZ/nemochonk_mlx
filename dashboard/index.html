@@ -1,0 +1,522 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>NemoChonk-95B · MLX Local Instrument</title>
+  <style>
+    @font-face {
+      font-family: "Suisse Intl";
+      src: url("/fonts/SuisseIntl-Regular.woff2") format("woff2");
+      font-weight: 400; font-style: normal;
+    }
+    @font-face {
+      font-family: "Suisse Intl";
+      src: url("/fonts/SuisseIntl-Bold.woff2") format("woff2");
+      font-weight: 700; font-style: normal;
+    }
+    @font-face {
+      font-family: "Suisse Works";
+      src: url("/fonts/SuisseWorks-RegularItalic-WebS.woff2") format("woff2");
+      font-weight: 400; font-style: italic;
+    }
+    @font-face {
+      font-family: "IBM Plex Mono";
+      src: url("/fonts/ibm-plex-mono-latin-400.woff2") format("woff2");
+      font-weight: 400; font-style: normal;
+    }
+    @font-face {
+      font-family: "IBM Plex Mono";
+      src: url("/fonts/ibm-plex-mono-latin-500.woff2") format("woff2");
+      font-weight: 500; font-style: normal;
+    }
+
+    :root {
+      --accent: #9e2b25;
+      --accent-reading: #7f1f1a;
+      --accent-surface: #f2dfdd;
+      --secondary: #1e3a5f;
+      --paper: #fefcf8;
+      --vellum: #f8f4ec;
+      --archive: #efe7da;
+      --desk: #e3dacb;
+      --ink: #1c1917;
+      --muted: #615a52;
+      --hairline: #d6ccbd;
+      --border-strong: #8b8175;
+      --sans: "Suisse Intl", -apple-system, BlinkMacSystemFont, sans-serif;
+      --serif: "Suisse Works", Georgia, serif;
+      --mono: "IBM Plex Mono", ui-monospace, monospace;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--desk);
+      color: var(--ink);
+      font-family: var(--sans);
+      -webkit-font-smoothing: antialiased;
+      padding: 28px;
+      min-height: 100vh;
+    }
+
+    .sheet {
+      max-width: 1280px;
+      margin: 0 auto;
+      background: var(--paper);
+      border: 1px solid var(--border-strong);
+      position: relative;
+      overflow: hidden;
+    }
+    .sheet::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      opacity: 0.048;
+      mix-blend-mode: multiply;
+      background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 240 240' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.88' numOctaves='4' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+      background-size: 200px 200px;
+    }
+
+    /* Header bar */
+    .topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 14px 28px;
+      border-bottom: 1px solid var(--hairline);
+      background: var(--vellum);
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    .topbar-left { display: flex; gap: 18px; align-items: center; }
+    .dot {
+      display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+      background: var(--accent); margin-right: 6px;
+    }
+    .dot.live { animation: pulse 1.6s infinite; }
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+    /* Hero title row */
+    .hero {
+      padding: 26px 28px 20px;
+      border-bottom: 1px solid var(--hairline);
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 24px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 34px;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      line-height: 1.05;
+    }
+    h1 em {
+      font-family: var(--serif);
+      font-weight: 400;
+      font-style: italic;
+      color: var(--accent);
+    }
+    .subtitle {
+      margin-top: 6px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    /* Telemetry Strip (4 instruments) */
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      border-bottom: 1px solid var(--hairline);
+    }
+    .metric {
+      padding: 18px 24px;
+      border-right: 1px solid var(--hairline);
+      background: var(--paper);
+    }
+    .metric:last-child { border-right: none; }
+    .metric-label {
+      font-family: var(--mono);
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    .metric-value {
+      font-size: 32px;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      line-height: 1;
+      font-variant-numeric: tabular-nums;
+    }
+    .metric-value.crimson { color: var(--accent); }
+    .metric-value.navy { color: var(--secondary); }
+    .metric-unit {
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 400;
+      color: var(--muted);
+      margin-left: 4px;
+    }
+    .bar-track {
+      margin-top: 10px;
+      height: 5px;
+      background: var(--archive);
+      position: relative;
+    }
+    .bar-fill {
+      height: 100%;
+      background: var(--accent);
+      transition: width 0.25s ease;
+    }
+    .bar-fill.navy { background: var(--secondary); }
+
+    /* Main 2-column workspace */
+    .workspace {
+      display: grid;
+      grid-template-columns: 1.65fr 1fr;
+      min-height: 460px;
+    }
+    .console-col {
+      padding: 24px 28px;
+      border-right: 1px solid var(--hairline);
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .side-col {
+      padding: 24px 24px;
+      background: var(--vellum);
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .section-tag {
+      font-family: var(--mono);
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.09em;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--hairline);
+      padding-bottom: 6px;
+    }
+
+    .output-box {
+      flex: 1;
+      background: var(--vellum);
+      border: 1px solid var(--hairline);
+      padding: 18px 20px;
+      font-size: 15px;
+      line-height: 1.62;
+      white-space: pre-wrap;
+      overflow-y: auto;
+      min-height: 290px;
+      max-height: 400px;
+    }
+    .cursor {
+      display: inline-block;
+      width: 7px; height: 15px;
+      background: var(--accent);
+      vertical-align: middle;
+      margin-left: 2px;
+      animation: blink 0.8s steps(1) infinite;
+    }
+    @keyframes blink { 50% { opacity: 0; } }
+
+    .prompt-row {
+      display: flex;
+      gap: 10px;
+      align-items: stretch;
+    }
+    textarea {
+      flex: 1;
+      font-family: var(--sans);
+      font-size: 14px;
+      padding: 11px 14px;
+      border: 1px solid var(--border-strong);
+      background: var(--paper);
+      color: var(--ink);
+      resize: none;
+      height: 54px;
+    }
+    select {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 0 12px;
+      border: 1px solid var(--border-strong);
+      background: var(--vellum);
+      color: var(--ink);
+      text-transform: uppercase;
+    }
+    button {
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 500;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      padding: 0 20px;
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: var(--paper);
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.5; cursor: wait; }
+
+    /* Sparkline SVG */
+    .chart-card {
+      background: var(--paper);
+      border: 1px solid var(--hairline);
+      padding: 14px 16px;
+    }
+    svg.spark {
+      width: 100%;
+      height: 110px;
+      display: block;
+      margin-top: 8px;
+    }
+
+    .spec-list {
+      margin: 0;
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 8px 12px;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+    .spec-list dt { color: var(--muted); }
+    .spec-list dd { margin: 0; font-weight: 500; text-align: right; }
+
+    .presets {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .preset-btn {
+      font-family: var(--mono);
+      font-size: 10px;
+      padding: 5px 9px;
+      background: var(--paper);
+      color: var(--ink);
+      border: 1px solid var(--hairline);
+      cursor: pointer;
+      text-transform: none;
+      letter-spacing: 0;
+    }
+    .preset-btn:hover { border-color: var(--accent); color: var(--accent); }
+  </style>
+</head>
+<body>
+  <div class="sheet">
+    <div class="topbar">
+      <div class="topbar-left">
+        <span><span class="dot live" id="statusDot"></span><span id="statusText">LOCAL METAL · READY</span></span>
+        <span>PLATE 00 · LIVE BENCHMARK</span>
+      </div>
+      <div id="deviceLabel">APPLE M4 PRO · 64 GB UNIFIED MEMORY</div>
+    </div>
+
+    <div class="hero">
+      <div>
+        <h1>NemoChonk 95B <em>in MLX</em></h1>
+        <div class="subtitle">mistralai/NemoChonk-Nano-95B-A7B-Preview · 95.2B total / 6.7B active · Q3-Mixed Custom Metal Kernels</div>
+      </div>
+      <div style="font-family:var(--mono);font-size:11px;color:var(--muted);text-align:right;">
+        17 DEC 2026 · DAY-0 PORT<br />
+        <span style="color:var(--accent);font-weight:500;">100% LOCAL · 0 CLOUD</span>
+      </div>
+    </div>
+
+    <div class="metrics">
+      <div class="metric">
+        <div class="metric-label">Decode Speed</div>
+        <div class="metric-value crimson"><span id="mTps">0.0</span><span class="metric-unit">tok/s</span></div>
+        <div class="bar-track"><div class="bar-fill" id="barTps" style="width:0%"></div></div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">Metal Memory</div>
+        <div class="metric-value navy"><span id="mRam">42.4</span><span class="metric-unit">/ 64 GB</span></div>
+        <div class="bar-track"><div class="bar-fill navy" id="barRam" style="width:66%"></div></div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">Prefill</div>
+        <div class="metric-value"><span id="mPrefill">—</span><span class="metric-unit">tok/s</span></div>
+        <div style="font-family:var(--mono);font-size:10px;color:var(--muted);margin-top:8px;" id="mPromptToks">0 prompt tokens</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">Generated</div>
+        <div class="metric-value"><span id="mGen">0</span><span class="metric-unit">tokens</span></div>
+        <div style="font-family:var(--mono);font-size:10px;color:var(--muted);margin-top:8px;" id="mLoad">Loaded in 8.7s</div>
+      </div>
+    </div>
+
+    <div class="workspace">
+      <div class="console-col">
+        <div class="section-tag">
+          <span>STREAM OUTPUT</span>
+          <span id="streamState">IDLE</span>
+        </div>
+        <div class="output-box" id="outputBox">Ready. Pick a prompt below and hit Run to stream the 95B model live on Apple Metal.</div>
+        <div class="presets">
+          <button class="preset-btn" onclick="setPrompt('How many prime numbers are there below 100? Answer concisely.')">Primes &lt; 100</button>
+          <button class="preset-btn" onclick="setPrompt('Explain the difference between linear attention and standard attention in 4 simple sentences.')">Linear vs Full Attention</button>
+          <button class="preset-btn" onclick="setPrompt('Write a clean Python function to detect a cycle in a directed graph.')">Python Graph Cycle</button>
+        </div>
+        <div class="prompt-row">
+          <textarea id="promptInput">How many prime numbers are there below 100? Answer concisely.</textarea>
+          <select id="effortSelect">
+            <option value="low" selected>Effort: Low</option>
+            <option value="high">Effort: High</option>
+            <option value="max">Effort: Max</option>
+          </select>
+          <button id="runBtn" onclick="runGeneration()">Run</button>
+        </div>
+      </div>
+
+      <div class="side-col">
+        <div class="chart-card">
+          <div class="section-tag">
+            <span>DECODE THROUGHPUT (TOK/S)</span>
+            <span id="peakTpsLabel">PEAK —</span>
+          </div>
+          <svg class="spark" id="sparkSvg" viewBox="0 0 360 110" preserveAspectRatio="none">
+            <line x1="0" y1="22" x2="360" y2="22" stroke="#d6ccbd" stroke-dasharray="3,3" />
+            <line x1="0" y1="55" x2="360" y2="55" stroke="#d6ccbd" stroke-dasharray="3,3" />
+            <line x1="0" y1="88" x2="360" y2="88" stroke="#d6ccbd" stroke-dasharray="3,3" />
+            <polyline id="sparkLine" fill="none" stroke="#9e2b25" stroke-width="2" points="" />
+          </svg>
+        </div>
+
+        <div class="chart-card">
+          <div class="section-tag">
+            <span>ARCHITECTURE · 40 BLOCKS</span>
+            <span>HYBRID</span>
+          </div>
+          <dl class="spec-list" style="margin-top:10px;">
+            <dt>Linear Attention (GDP H=3)</dt><dd>32 blocks</dd>
+            <dt>Sparse Full Attn (DSA NoPE)</dt><dd>8 blocks</dd>
+            <dt>Shortcut Latent MoE</dt><dd>28 × 512 exp (top-10)</dd>
+            <dt>Wide Residual Streams</dt><dd>3 parallel streams</dd>
+            <dt>Routed Experts Quant</dt><dd>3-bit affine (g64)</dd>
+            <dt>Attention / Embeddings</dt><dd>4-bit affine (g64)</dd>
+            <dt>Custom Metal Kernels</dt><dd>clamped_relu2 · gRMS</dd>
+          </dl>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const tpsHistory = [];
+    let peakTps = 0;
+
+    function setPrompt(txt) {
+      document.getElementById("promptInput").value = txt;
+    }
+
+    function updateSparkline() {
+      const pts = tpsHistory.slice(-80);
+      if (pts.length < 2) return;
+      const maxVal = Math.max(65, ...pts);
+      const coords = pts.map((v, i) => {
+        const x = (i / (pts.length - 1)) * 360;
+        const y = 104 - (v / maxVal) * 92;
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      }).join(" ");
+      document.getElementById("sparkLine").setAttribute("points", coords);
+      document.getElementById("peakTpsLabel").textContent = `PEAK ${peakTps.toFixed(1)} TOK/S`;
+    }
+
+    async function refreshStatus() {
+      try {
+        const r = await fetch("/api/status");
+        const d = await r.json();
+        document.getElementById("mRam").textContent = d.active_gb.toFixed(1);
+        document.getElementById("barRam").style.width = `${Math.min(100, (d.active_gb / d.total_gb) * 100)}%`;
+        document.getElementById("mLoad").textContent = `Loaded in ${d.load_seconds}s`;
+        if (d.demo) {
+          document.getElementById("statusText").textContent = "PREVIEW MODE (NO WEIGHTS LOADED)";
+        }
+      } catch (e) {}
+    }
+
+    async function runGeneration() {
+      const btn = document.getElementById("runBtn");
+      const out = document.getElementById("outputBox");
+      btn.disabled = true;
+      tpsHistory.length = 0;
+      peakTps = 0;
+      out.innerHTML = '<span class="cursor"></span>';
+      document.getElementById("streamState").textContent = "PREFILLING...";
+      document.getElementById("statusText").textContent = "RUNNING ON METAL GPU";
+
+      const res = await fetch("/api/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          prompt: document.getElementById("promptInput").value,
+          reasoning_effort: document.getElementById("effortSelect").value,
+          max_tokens: 300,
+          temperature: 0.7,
+        }),
+      });
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      let text = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split("\n\n");
+        buf = lines.pop();
+        for (const line of lines) {
+          if (!line.startsWith("data: ")) continue;
+          const ev = JSON.parse(line.slice(6));
+          if (ev.type === "prefill") {
+            document.getElementById("mPrefill").textContent = ev.prefill_tps;
+            document.getElementById("mPromptToks").textContent = `${ev.prompt_tokens} prompt tokens`;
+            document.getElementById("streamState").textContent = "STREAMING...";
+          } else if (ev.type === "token") {
+            text += ev.text;
+            out.textContent = text;
+            const cur = document.createElement("span");
+            cur.className = "cursor";
+            out.appendChild(cur);
+            out.scrollTop = out.scrollHeight;
+
+            document.getElementById("mTps").textContent = ev.tps.toFixed(1);
+            document.getElementById("barTps").style.width = `${Math.min(100, (ev.tps / 70) * 100)}%`;
+            document.getElementById("mGen").textContent = ev.n_tokens;
+            document.getElementById("mRam").textContent = ev.peak_gb.toFixed(1);
+            document.getElementById("barRam").style.width = `${Math.min(100, (ev.peak_gb / 64) * 100)}%`;
+
+            if (ev.tps > peakTps) peakTps = ev.tps;
+            tpsHistory.push(ev.tps);
+            updateSparkline();
+          } else if (ev.type === "done") {
+            out.textContent = text;
+            document.getElementById("streamState").textContent = `DONE · ${ev.avg_tps} TOK/S`;
+            document.getElementById("statusText").textContent = "LOCAL METAL · READY";
+          }
+        }
+      }
+      btn.disabled = false;
+    }
+
+    refreshStatus();
+  </script>
+</body>
+</html>
