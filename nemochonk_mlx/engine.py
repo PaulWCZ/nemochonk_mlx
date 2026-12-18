@@ -36,7 +36,7 @@ from mistral_common.protocol.instruct.messages import (
     UserMessage,
 )
 from mistral_common.protocol.instruct.request import ChatCompletionRequest
-from mistral_common.protocol.instruct.tool_calls import Function, Tool
+from mistral_common.protocol.instruct.tool_calls import Function, FunctionCall, Tool, ToolCall
 from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
 
 from .hardware import HardwareProfile, detect_hardware_profile, enforce_jetsam_guardrail
@@ -55,6 +55,7 @@ from .vision import (
 
 # Tekken v15 control token IDs (verified from reference/tekken.json)
 TOOL_CALLS_TOKEN_ID = 9    # [TOOL_CALLS]
+ARGS_TOKEN_ID = 32         # [ARGS]
 THINK_START_TOKEN_ID = 34  # [THINK]
 THINK_END_TOKEN_ID = 35    # [/THINK]
 
@@ -304,10 +305,32 @@ def mtp_speculative_step(
 
 
 def parse_mistral_tool_calls(raw_tool_str: str) -> List[Dict[str, Any]]:
-    """Parse Mistral `[TOOL_CALLS]` JSON payload into OpenAI-style tool_calls list."""
+    """Parse Mistral `[TOOL_CALLS]` payload (both Tekken v15 `name[ARGS]{...}` and JSON list)."""
     raw = raw_tool_str.strip()
     if not raw:
         return []
+    # Tekken v15 format: `<name>[ARGS]<json>` (possibly multiple separated by `[TOOL_CALLS]`)
+    if "[ARGS]" in raw:
+        calls: List[Dict[str, Any]] = []
+        segments = [s.strip() for s in raw.split("[TOOL_CALLS]") if s.strip()]
+        for idx, seg in enumerate(segments):
+            if "[ARGS]" not in seg:
+                continue
+            name, args_str = seg.split("[ARGS]", 1)
+            name = name.strip()
+            args_str = args_str.strip()
+            try:
+                parsed_args = json.loads(args_str)
+                args_json = json.dumps(parsed_args, ensure_ascii=False)
+            except json.JSONDecodeError:
+                args_json = args_str
+            calls.append({
+                "id": f"call_{idx}_{int(time.time() * 1000) % 100000}",
+                "type": "function",
+                "function": {"name": name, "arguments": args_json},
+            })
+        return calls
+
     try:
         parsed = json.loads(raw)
         if isinstance(parsed, dict):
@@ -400,7 +423,22 @@ def _to_mistral_messages(messages: List[Dict[str, Any]]) -> List[Any]:
         if role == "system":
             out.append(SystemMessage(content=content))
         elif role == "assistant":
-            out.append(AssistantMessage(content=content))
+            raw_tcs = msg.get("tool_calls")
+            tc_objs = None
+            if raw_tcs:
+                tc_objs = []
+                for idx, tc in enumerate(raw_tcs):
+                    fn = tc.get("function", tc)
+                    a = fn.get("arguments", "{}")
+                    if not isinstance(a, str):
+                        a = json.dumps(a, ensure_ascii=False)
+                    tc_objs.append(
+                        ToolCall(
+                            id=tc.get("id") or f"call_{idx}",
+                            function=FunctionCall(name=fn.get("name", ""), arguments=a),
+                        )
+                    )
+            out.append(AssistantMessage(content=content or ("" if not tc_objs else None), tool_calls=tc_objs))
         elif role == "tool":
             out.append(
                 ToolMessage(
@@ -727,7 +765,13 @@ class NemoChonkEngine:
                     y = next_y
                     continue
                 if tok_id == TOOL_CALLS_TOKEN_ID:
+                    if in_tool and tool_buf:
+                        tool_buf += "[TOOL_CALLS]"
                     in_tool = True
+                    y = next_y
+                    continue
+                if tok_id == ARGS_TOKEN_ID and in_tool:
+                    tool_buf += "[ARGS]"
                     y = next_y
                     continue
 
@@ -927,7 +971,12 @@ class NemoChonkEngine:
                     in_think = False
                     return n_gen < params.max_tokens
                 if tid == TOOL_CALLS_TOKEN_ID:
+                    if in_tool and tool_buf:
+                        tool_buf += "[TOOL_CALLS]"
                     in_tool = True
+                    return n_gen < params.max_tokens
+                if tid == ARGS_TOKEN_ID and in_tool:
+                    tool_buf += "[ARGS]"
                     return n_gen < params.max_tokens
 
                 piece = tokenizer.decode([tid])
